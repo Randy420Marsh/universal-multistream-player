@@ -118,7 +118,17 @@ chrome.webRequest.onCompleted.addListener(
 
 // Clean up when tabs close
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const entry = playlistsByTab.get(tabId);
   playlistsByTab.delete(tabId);
+
+  if (entry && entry.originHost) {
+    const latest = latestByOriginHost.get(entry.originHost);
+    if (latest && latest.tabId === tabId) {
+      latestByOriginHost.delete(entry.originHost);
+      log('Cleared latest playlist for host after tab close', entry.originHost);
+    }
+  }
+
   if (playerTabId === tabId) {
     playerTabId = null;
   }

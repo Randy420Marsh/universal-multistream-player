@@ -17,6 +17,9 @@
     footerHideDelayMs: 5000
   };
 
+  const isTesting =
+    typeof window !== 'undefined' && window.__HLS_PLAYER_TESTING__ === true;
+
   function log(...args) {
     console.log('[HLSMulti:player]', ...args);
   }
@@ -858,39 +861,80 @@ async function reloadStreamFromOrigin(stream) {
     }
   }
 
+  function parseLayoutJSON(text) {
+    if (typeof text !== 'string') {
+      throw new Error('Layout JSON must be a string');
+    }
+
+    const layout = JSON.parse(text);
+    if (!Array.isArray(layout)) {
+      throw new Error('Layout JSON must be an array');
+    }
+    return layout;
+  }
+
+  function rebuildLayout(layout, options = {}) {
+    if (!Array.isArray(layout)) {
+      throw new Error('Layout JSON must be an array');
+    }
+
+    const {
+      addStreamFn = addStream,
+      streamStore = streams,
+      grid = gridEl
+    } = options;
+
+    const existing = streamStore.slice();
+    existing.forEach((s) => {
+      if (s && typeof s.destroy === 'function') s.destroy();
+    });
+    streamStore.length = 0;
+    if (grid) {
+      grid.innerHTML = '';
+    }
+
+    layout.forEach((item) => {
+      if (!item || typeof item.url !== 'string') return;
+      const url = item.url.trim();
+      if (!url) return;
+
+      let sourceTabId = null;
+      if (typeof item.sourceTabId === 'number') {
+        sourceTabId = !Number.isNaN(item.sourceTabId) ? item.sourceTabId : null;
+      } else if (
+        typeof item.sourceTabId === 'string' &&
+        item.sourceTabId.trim() !== '' &&
+        !Number.isNaN(Number(item.sourceTabId))
+      ) {
+        sourceTabId = Number(item.sourceTabId);
+      }
+
+      addStreamFn(
+        url,
+        item.originPageUrl || null,
+        item.originHost || null,
+        item.originTitle || null,
+        sourceTabId
+      );
+    });
+
+    if (layout.length === 0) {
+      updateStreamCount();
+      clearLayoutFromSession();
+    }
+  }
+
+  function importLayoutFromText(text, options) {
+    const layout = parseLayoutJSON(text);
+    rebuildLayout(layout, options);
+    return layout;
+  }
+
   function importLayout() {
     const text = window.prompt('Paste previously exported layout JSON:', '');
     if (!text) return;
     try {
-      const layout = JSON.parse(text);
-      if (!Array.isArray(layout)) {
-        throw new Error('Layout JSON must be an array');
-      }
-
-      // Destroy existing streams
-      const existing = streams.slice();
-      existing.forEach((s) => {
-        if (s.destroy) s.destroy();
-      });
-      streams.length = 0;
-      gridEl.innerHTML = '';
-
-      layout.forEach((item) => {
-        if (item && item.url) {
-          const n =
-            typeof item.sourceTabId === 'number'
-              ? item.sourceTabId
-              : Number(item.sourceTabId);
-          const sourceTabId = !Number.isNaN(n) ? n : null;
-          addStream(
-            item.url,
-            item.originPageUrl || null,
-            item.originHost || null,
-            item.originTitle || null,
-            sourceTabId
-          );
-        }
-      });
+      importLayoutFromText(text);
     } catch (e) {
       alert('Failed to import layout: ' + e.message);
     }
@@ -954,9 +998,26 @@ async function reloadStreamFromOrigin(stream) {
     });
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
+  const testApi = {
+    parseLayoutJSON,
+    rebuildLayout,
+    importLayoutFromText
+  };
+
+  if (typeof window !== 'undefined' && isTesting) {
+    window.__PLAYER_TESTING__ = testApi;
+    window.__PLAYER_TESTING_INIT__ = init;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = testApi;
+  }
+
+  if (!isTesting) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
   }
 })();
