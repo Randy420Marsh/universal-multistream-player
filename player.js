@@ -9,6 +9,10 @@
 
   const streams = [];
   let inactivityTimer = null;
+  let layoutObserver = null;
+  let layoutSyncTimer = null;
+  let lastLayoutSignature = '';
+  let urlInputCounter = 0;
 
   const config = {
     retryIntervalSeconds: 10,
@@ -37,6 +41,24 @@
     return streams.filter(
       (s) => s && s.dom && s.dom.container && s.dom.container.isConnected
     );
+  }
+
+  function getActiveStreamsInDomOrder() {
+    const connected = getActiveStreams();
+    if (!gridEl || connected.length === 0) return connected;
+
+    const ordered = Array.from(gridEl.children)
+      .map((child) => connected.find((s) => s.dom.container === child))
+      .filter(Boolean);
+
+    // Add any connected streams that are not currently in the DOM order list.
+    connected.forEach((s) => {
+      if (!ordered.includes(s)) {
+        ordered.push(s);
+      }
+    });
+
+    return ordered;
   }
 
   function updateStreamCount() {
@@ -124,6 +146,40 @@
         }
       }
     }, 2000);
+  }
+
+  function refreshLayoutState() {
+    const ordered = getActiveStreamsInDomOrder();
+    const signature = ordered.map((s) => s.url).join('|');
+
+    if (signature !== lastLayoutSignature) {
+      streams.length = 0;
+      streams.push(...ordered);
+      lastLayoutSignature = signature;
+      updateStreamCount();
+      saveLayoutToSession();
+      return;
+    }
+
+    // Keep the grid sizing fresh even if nothing structural changed.
+    applyGridLayout();
+  }
+
+  function startLayoutTracking() {
+    if (!gridEl) return;
+
+    refreshLayoutState();
+
+    if (layoutObserver) {
+      layoutObserver.disconnect();
+    }
+    layoutObserver = new MutationObserver(() => refreshLayoutState());
+    layoutObserver.observe(gridEl, { childList: true });
+
+    if (layoutSyncTimer) {
+      clearInterval(layoutSyncTimer);
+    }
+    layoutSyncTimer = setInterval(refreshLayoutState, 2000);
   }
 
   function markStreamEnded(stream) {
@@ -300,6 +356,8 @@
     urlInput.className = 'stream-url-input';
     urlInput.type = 'text';
     urlInput.readOnly = true;
+    urlInput.name = 'stream-url';
+    urlInput.id = `stream-url-${++urlInputCounter}`;
     urlInput.value = url;
 
     footerLeft.appendChild(badge);
@@ -845,13 +903,7 @@ async function reloadStreamFromOrigin(stream) {
   function saveLayoutToSession() {
     try {
       if (typeof sessionStorage === 'undefined') return;
-      const layout = getActiveStreams().map((s) => ({
-        url: s.url,
-        originPageUrl: s.originPageUrl || null,
-        originHost: s.originHost || null,
-        originTitle: s.originTitle || null,
-        sourceTabId: typeof s.sourceTabId === 'number' ? s.sourceTabId : null
-      }));
+      const layout = getLayoutSnapshot();
       sessionStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
     } catch (e) {
       log('Failed to save layout to sessionStorage', e);
@@ -883,18 +935,23 @@ async function reloadStreamFromOrigin(stream) {
 
   function exportLayout() {
     try {
-      const layout = getActiveStreams().map((s) => ({
-        url: s.url,
-        originPageUrl: s.originPageUrl || null,
-        originHost: s.originHost || null,
-        originTitle: s.originTitle || null,
-        sourceTabId: typeof s.sourceTabId === 'number' ? s.sourceTabId : null
-      }));
+      const layout = getLayoutSnapshot();
       const json = JSON.stringify(layout, null, 2);
       window.prompt('Copy this layout JSON to save it:', json);
     } catch (e) {
       alert('Failed to export layout: ' + e.message);
     }
+  }
+
+  function getLayoutSnapshot() {
+    return getActiveStreamsInDomOrder().map((s, index) => ({
+      url: s.url,
+      originPageUrl: s.originPageUrl || null,
+      originHost: s.originHost || null,
+      originTitle: s.originTitle || null,
+      sourceTabId: typeof s.sourceTabId === 'number' ? s.sourceTabId : null,
+      position: index
+    }));
   }
 
   function parseLayoutJSON(text) {
@@ -929,7 +986,15 @@ async function reloadStreamFromOrigin(stream) {
       grid.innerHTML = '';
     }
 
-    layout.forEach((item) => {
+    const sortedLayout = layout
+      .slice()
+      .sort((a, b) => {
+        const posA = Number.isFinite(a.position) ? a.position : Number.POSITIVE_INFINITY;
+        const posB = Number.isFinite(b.position) ? b.position : Number.POSITIVE_INFINITY;
+        return posA - posB;
+      });
+
+    sortedLayout.forEach((item) => {
       if (!item || typeof item.url !== 'string') return;
       const url = item.url.trim();
       if (!url) return;
@@ -1022,8 +1087,15 @@ async function reloadStreamFromOrigin(stream) {
 
 
     startInactivityMonitor();
+    startLayoutTracking();
 
     window.addEventListener('beforeunload', () => {
+      if (layoutObserver) {
+        layoutObserver.disconnect();
+      }
+      if (layoutSyncTimer) {
+        clearInterval(layoutSyncTimer);
+      }
       streams.forEach((s) => {
         try {
           if (s.hls) s.hls.destroy();
