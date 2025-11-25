@@ -14,7 +14,8 @@
     retryIntervalSeconds: 10,
     retryMaxAttempts: 3,
     scrollTitlesOnHover: false,
-    footerHideDelayMs: 5000
+    footerHideDelayMs: 5000,
+    maxGridColumns: 3
   };
 
   const isTesting =
@@ -32,8 +33,14 @@
     globalErrorEl.textContent = text || '';
   }
 
+  function getActiveStreams() {
+    return streams.filter(
+      (s) => s && s.dom && s.dom.container && s.dom.container.isConnected
+    );
+  }
+
   function updateStreamCount() {
-    const count = streams.length;
+    const count = getActiveStreams().length;
     if (count === 0) {
       setGlobalStatus('No streams yet');
     } else if (count === 1) {
@@ -41,6 +48,8 @@
     } else {
       setGlobalStatus(`${count} streams (muted by default)`);
     }
+
+    applyGridLayout();
   }
 
   function loadPlayerConfig() {
@@ -57,7 +66,8 @@
         {
           retryIntervalSeconds: 10,
           retryMaxAttempts: 3,
-          scrollTitlesOnHover: false
+          scrollTitlesOnHover: false,
+          maxGridColumns: 3
         },
         (items) => {
           const interval = Number(items.retryIntervalSeconds);
@@ -69,10 +79,36 @@
             config.retryMaxAttempts = Math.min(5, Math.max(1, attempts));
           }
           config.scrollTitlesOnHover = !!items.scrollTitlesOnHover;
+
+          const cols = Number(items.maxGridColumns);
+          if (!Number.isNaN(cols)) {
+            config.maxGridColumns = Math.min(8, Math.max(1, cols));
+          }
+
+          applyGridLayout();
           resolve();
         }
       );
     });
+  }
+
+  function applyGridLayout() {
+    if (!gridEl) return;
+
+    const activeCount = getActiveStreams().length;
+    if (activeCount <= 1) {
+      gridEl.style.gridTemplateColumns = '1fr';
+      gridEl.style.gridAutoRows = '1fr';
+      return;
+    }
+
+    const cols = Math.min(
+      Math.max(2, Number.isFinite(config.maxGridColumns) ? config.maxGridColumns : 3),
+      activeCount
+    );
+
+    gridEl.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+    gridEl.style.gridAutoRows = 'minmax(180px, auto)';
   }
 
   function startInactivityMonitor() {
@@ -809,7 +845,7 @@ async function reloadStreamFromOrigin(stream) {
   function saveLayoutToSession() {
     try {
       if (typeof sessionStorage === 'undefined') return;
-      const layout = streams.map((s) => ({
+      const layout = getActiveStreams().map((s) => ({
         url: s.url,
         originPageUrl: s.originPageUrl || null,
         originHost: s.originHost || null,
@@ -847,7 +883,7 @@ async function reloadStreamFromOrigin(stream) {
 
   function exportLayout() {
     try {
-      const layout = streams.map((s) => ({
+      const layout = getActiveStreams().map((s) => ({
         url: s.url,
         originPageUrl: s.originPageUrl || null,
         originHost: s.originHost || null,
