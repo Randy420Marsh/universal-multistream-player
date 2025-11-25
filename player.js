@@ -1,0 +1,962 @@
+// player.js
+
+(function () {
+  const gridEl = document.getElementById('grid');
+  const globalStatusEl = document.getElementById('global-status');
+  const globalErrorEl = document.getElementById('error-global');
+  const btnExport = document.getElementById('btnExport');
+  const btnImport = document.getElementById('btnImport');
+
+  const streams = [];
+  let inactivityTimer = null;
+
+  const config = {
+    retryIntervalSeconds: 10,
+    retryMaxAttempts: 3,
+    scrollTitlesOnHover: false,
+    footerHideDelayMs: 5000
+  };
+
+  function log(...args) {
+    console.log('[HLSMulti:player]', ...args);
+  }
+
+  function setGlobalStatus(text) {
+    globalStatusEl.textContent = text || '';
+  }
+
+  function setGlobalError(text) {
+    globalErrorEl.textContent = text || '';
+  }
+
+  function updateStreamCount() {
+    const count = streams.length;
+    if (count === 0) {
+      setGlobalStatus('No streams yet');
+    } else if (count === 1) {
+      setGlobalStatus('1 stream (muted by default)');
+    } else {
+      setGlobalStatus(`${count} streams (muted by default)`);
+    }
+  }
+
+  function loadPlayerConfig() {
+    return new Promise((resolve) => {
+      if (
+        typeof chrome === 'undefined' ||
+        !chrome.storage ||
+        !chrome.storage.sync
+      ) {
+        resolve();
+        return;
+      }
+      chrome.storage.sync.get(
+        {
+          retryIntervalSeconds: 10,
+          retryMaxAttempts: 3,
+          scrollTitlesOnHover: false
+        },
+        (items) => {
+          const interval = Number(items.retryIntervalSeconds);
+          if (!Number.isNaN(interval)) {
+            config.retryIntervalSeconds = Math.min(60, Math.max(3, interval));
+          }
+          const attempts = Number(items.retryMaxAttempts);
+          if (!Number.isNaN(attempts)) {
+            config.retryMaxAttempts = Math.min(5, Math.max(1, attempts));
+          }
+          config.scrollTitlesOnHover = !!items.scrollTitlesOnHover;
+          resolve();
+        }
+      );
+    });
+  }
+
+  function startInactivityMonitor() {
+    if (inactivityTimer) return;
+    inactivityTimer = setInterval(() => {
+      const now = Date.now();
+      for (const stream of streams) {
+        if (!stream.hls && !stream.usesNativeHls) continue;
+        if (stream.ended) continue;
+        if (!stream.lastDataTime) continue;
+        if (now - stream.lastDataTime > 10000) {
+          markStreamEnded(stream);
+        }
+      }
+    }, 2000);
+  }
+
+  function markStreamEnded(stream) {
+    if (stream.ended) return;
+    stream.ended = true;
+    try {
+      if (stream.dom.endedOverlay) {
+        stream.dom.endedOverlay.classList.add('visible');
+      }
+      if (stream.dom.video) {
+        stream.dom.video.pause();
+      }
+      if (stream.hls) {
+        stream.hls.stopLoad();
+      }
+    } catch (e) {
+      log('Error while marking stream ended', e);
+    }
+    startRetryForStream(stream);
+  }
+
+  function clearEnded(stream) {
+    if (!stream.ended) return;
+    stream.ended = false;
+    try {
+      if (stream.dom.endedOverlay) {
+        stream.dom.endedOverlay.classList.remove('visible');
+      }
+    } catch (e) {
+      log('Error while clearing ended state', e);
+    }
+  }
+
+  function cancelStreamRetry(stream) {
+    if (stream.retryTimeoutId) {
+      clearTimeout(stream.retryTimeoutId);
+      stream.retryTimeoutId = null;
+    }
+  }
+
+  function scheduleRetry(stream) {
+    cancelStreamRetry(stream);
+    if (config.retryMaxAttempts <= 0) return;
+    if (stream.retryAttempts >= config.retryMaxAttempts) return;
+
+    const delayMs = config.retryIntervalSeconds * 1000;
+    stream.retryTimeoutId = setTimeout(async () => {
+      if (!stream.ended) {
+        cancelStreamRetry(stream);
+        return;
+      }
+
+      const success = await retryCheckForStream(stream);
+      if (success) {
+        stream.retryAttempts = 0;
+        cancelStreamRetry(stream);
+        return;
+      }
+
+      stream.retryAttempts += 1;
+      scheduleRetry(stream);
+    }, delayMs);
+  }
+
+  async function retryCheckForStream(stream) {
+    if (
+      typeof chrome === 'undefined' ||
+      !chrome.runtime ||
+      !chrome.runtime.sendMessage
+    ) {
+      return false;
+    }
+
+    let resp = null;
+
+    // Prefer per-tab lookup if we know the source tab
+    if (typeof stream.sourceTabId === 'number' && stream.sourceTabId >= 0) {
+      resp = await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            type: 'getLatestPlaylistForTab',
+            tabId: stream.sourceTabId
+          },
+          (res) => {
+            if (chrome.runtime.lastError) {
+              log(
+                'retryCheckForStream (tab) message error',
+                chrome.runtime.lastError.message
+              );
+              resolve(null);
+            } else {
+              resolve(res);
+            }
+          }
+        );
+      });
+    }
+
+
+    if (!resp || !resp.ok || !resp.playlistUrl) {
+      return false;
+    }
+
+    stream.url = resp.playlistUrl;
+    stream.dom.urlInput.value = resp.playlistUrl;
+
+    initializeStreamPlayback(stream);
+    return true;
+  }
+
+  function startRetryForStream(stream) {
+    stream.retryAttempts = 0;
+    scheduleRetry(stream);
+  }
+
+  function showFooter(stream) {
+    const footer = stream.dom.footer;
+    if (!footer) return;
+    footer.classList.add('visible');
+    if (stream.footerHideTimer) {
+      clearTimeout(stream.footerHideTimer);
+      stream.footerHideTimer = null;
+    }
+    stream.footerHideTimer = setTimeout(() => {
+      hideFooter(stream);
+    }, config.footerHideDelayMs);
+  }
+
+  function hideFooter(stream) {
+    const footer = stream.dom.footer;
+    if (!footer) return;
+    footer.classList.remove('visible');
+    if (stream.footerHideTimer) {
+      clearTimeout(stream.footerHideTimer);
+      stream.footerHideTimer = null;
+    }
+  }
+
+  function createStreamCard(url, originTitle) {
+    const container = document.createElement('div');
+    container.className = 'stream';
+
+    const header = document.createElement('div');
+    header.className = 'stream-header';
+
+    const titleText = document.createElement('span');
+    titleText.className = 'stream-title-text';
+    titleText.textContent = originTitle || 'Stream';
+    header.appendChild(titleText);
+    container.appendChild(header);
+
+    const video = document.createElement('video');
+    video.controls = true;
+    video.muted = true;
+    video.playsInline = true;
+    container.appendChild(video);
+
+    const endedOverlay = document.createElement('div');
+    endedOverlay.className = 'stream-ended-overlay';
+    endedOverlay.textContent = 'Stream ended';
+    container.appendChild(endedOverlay);
+
+    const footer = document.createElement('div');
+    footer.className = 'stream-footer';
+
+    const footerLeft = document.createElement('div');
+    footerLeft.className = 'stream-footer-left';
+
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = 'HLS';
+
+    const urlInput = document.createElement('input');
+    urlInput.className = 'stream-url-input';
+    urlInput.type = 'text';
+    urlInput.readOnly = true;
+    urlInput.value = url;
+
+    footerLeft.appendChild(badge);
+    footerLeft.appendChild(urlInput);
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'stream-footer-right';
+
+    const qualitySelect = document.createElement('select');
+    qualitySelect.className = 'stream-quality';
+    qualitySelect.disabled = true;
+    qualitySelect.innerHTML = '<option>Loading...</option>';
+
+    const reloadBtn = document.createElement('button');
+    reloadBtn.className = 'stream-button';
+    reloadBtn.textContent = 'Reload';
+
+    const openSourceBtn = document.createElement('button');
+    openSourceBtn.className = 'stream-button';
+    openSourceBtn.textContent = 'Open page';
+
+    const removeBtn = document.createElement('button');
+    removeBtn.className = 'stream-button danger';
+    removeBtn.textContent = '✕';
+
+    footerRight.appendChild(qualitySelect);
+    footerRight.appendChild(reloadBtn);
+    footerRight.appendChild(openSourceBtn);
+    footerRight.appendChild(removeBtn);
+
+    footer.appendChild(footerLeft);
+    footer.appendChild(footerRight);
+
+    container.appendChild(footer);
+    gridEl.appendChild(container);
+
+    return {
+      container,
+      header,
+      titleText,
+      video,
+      urlInput,
+      qualitySelect,
+      reloadBtn,
+      openSourceBtn,
+      removeBtn,
+      endedOverlay,
+      footer
+    };
+  }
+
+  function setupFooterAutoHide(stream) {
+    const container = stream.dom.container;
+    const footer = stream.dom.footer;
+
+    const trigger = () => {
+      showFooter(stream);
+    };
+
+    container.addEventListener('mouseenter', trigger);
+    container.addEventListener('mousemove', trigger);
+    footer.addEventListener('mouseenter', trigger);
+
+    // Show briefly on initial creation
+    showFooter(stream);
+  }
+
+  function setupTitleScrolling(stream) {
+    const titleText = stream.dom.titleText;
+    if (!titleText) return;
+
+    titleText.addEventListener('mouseenter', () => {
+      if (!config.scrollTitlesOnHover) return;
+      if (titleText.scrollWidth > titleText.clientWidth) {
+        titleText.classList.add('scrolling');
+      }
+    });
+
+    titleText.addEventListener('mouseleave', () => {
+      titleText.classList.remove('scrolling');
+    });
+  }
+
+  function setupDragAndDrop(stream) {
+    const el = stream.dom.container;
+    el.draggable = true;
+
+    el.addEventListener('dragstart', (e) => {
+      try {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', stream.url);
+      } catch (_) {
+        // ignore
+      }
+      el.classList.add('dragging');
+      showFooter(stream);
+    });
+
+    el.addEventListener('dragend', () => {
+      el.classList.remove('dragging');
+      el.classList.remove('drag-over');
+    });
+
+    el.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'move';
+      }
+      el.classList.add('drag-over');
+    });
+
+    el.addEventListener('dragleave', () => {
+      el.classList.remove('drag-over');
+    });
+
+    el.addEventListener('drop', (e) => {
+      e.preventDefault();
+      el.classList.remove('drag-over');
+      let sourceUrl = '';
+      try {
+        sourceUrl = e.dataTransfer.getData('text/plain');
+      } catch (_) {
+        return;
+      }
+      const targetUrl = stream.url;
+      if (!sourceUrl || sourceUrl === targetUrl) return;
+      swapStreamsByUrl(sourceUrl, targetUrl);
+    });
+  }
+
+  function swapStreamsByUrl(urlA, urlB) {
+    const indexA = streams.findIndex((s) => s.url === urlA);
+    const indexB = streams.findIndex((s) => s.url === urlB);
+    if (indexA === -1 || indexB === -1 || indexA === indexB) return;
+
+    const streamA = streams[indexA];
+    const streamB = streams[indexB];
+
+    // Swap in the array
+    streams[indexA] = streamB;
+    streams[indexB] = streamA;
+
+    // Swap DOM nodes
+    const nodeA = streamA.dom.container;
+    const nodeB = streamB.dom.container;
+    const siblingA = nodeA.nextSibling;
+    const siblingB = nodeB.nextSibling;
+
+    if (siblingA === nodeB) {
+      gridEl.insertBefore(nodeB, nodeA);
+    } else if (siblingB === nodeA) {
+      gridEl.insertBefore(nodeA, nodeB);
+    } else {
+      if (siblingA) {
+        gridEl.insertBefore(nodeB, siblingA);
+      } else {
+        gridEl.appendChild(nodeB);
+      }
+      if (siblingB) {
+        gridEl.insertBefore(nodeA, siblingB);
+      } else {
+        gridEl.appendChild(nodeA);
+      }
+    }
+
+    saveLayoutToSession();
+  }
+
+
+  function initializeStreamPlayback(stream) {
+    const { video, qualitySelect } = stream.dom;
+
+    cancelStreamRetry(stream);
+    clearEnded(stream);
+
+    stream.lastDataTime = Date.now();
+    stream.ended = false;
+
+    // Reset UI
+    qualitySelect.disabled = true;
+    qualitySelect.innerHTML = '<option>Loading...</option>';
+
+    // Clear old hls instance
+    if (stream.hls) {
+      try {
+        stream.hls.destroy();
+      } catch (_) {
+        // ignore
+      }
+      stream.hls = null;
+    }
+
+    // Reset video element
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch (_) {
+      // ignore
+    }
+
+    stream.usesNativeHls = false;
+
+    // Hls.js path
+    if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: true
+      });
+      stream.hls = hls;
+
+      const updateActivity = () => {
+        stream.lastDataTime = Date.now();
+        if (stream.ended) clearEnded(stream);
+      };
+
+      hls.loadSource(stream.url);
+      hls.attachMedia(video);
+
+      hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
+        log('MANIFEST_PARSED for stream', stream.url, data);
+
+        updateActivity();
+
+        const levels = (data && data.levels) || [];
+        qualitySelect.innerHTML = '';
+
+        const autoOpt = document.createElement('option');
+        autoOpt.value = '-1';
+        autoOpt.textContent = 'Auto';
+        qualitySelect.appendChild(autoOpt);
+
+        levels.forEach((level, index) => {
+          const opt = document.createElement('option');
+          opt.value = String(index);
+          const res = level.height ? `${level.height}p` : '';
+          const br = level.bitrate ? `${(level.bitrate / 1000).toFixed(0)} kbps` : '';
+          opt.textContent = [res, br].filter(Boolean).join(' ');
+          qualitySelect.appendChild(opt);
+        });
+
+        qualitySelect.disabled = false;
+        qualitySelect.value = '-1';
+
+        video
+          .play()
+          .catch((err) => {
+            log('Autoplay blocked, user interaction required', err);
+          });
+      });
+
+      hls.on(Hls.Events.FRAG_LOADED, () => {
+        updateActivity();
+      });
+
+      hls.on(Hls.Events.LEVEL_UPDATED, () => {
+        updateActivity();
+      });
+
+      hls.on(Hls.Events.ERROR, (event, data) => {
+        log('HLS error for stream', stream.url, data);
+        // Handling is via inactivity + retries
+      });
+
+      qualitySelect.onchange = () => {
+        const value = parseInt(qualitySelect.value, 10);
+        if (isNaN(value) || value === -1) {
+          hls.currentLevel = -1;
+        } else {
+          hls.currentLevel = value;
+        }
+      };
+
+      startInactivityMonitor();
+      return;
+    }
+
+    // Native HLS path (e.g. Safari)
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      stream.usesNativeHls = true;
+      video.src = stream.url;
+
+      const updateActivity = () => {
+        stream.lastDataTime = Date.now();
+        if (stream.ended) clearEnded(stream);
+      };
+
+      video.addEventListener('timeupdate', updateActivity);
+      video.addEventListener('progress', updateActivity);
+      video.addEventListener('playing', updateActivity);
+      video.addEventListener('ended', () => {
+        markStreamEnded(stream);
+      });
+
+      video.addEventListener('loadedmetadata', () => {
+        video
+          .play()
+          .catch((err) => {
+            log('Autoplay blocked (native), user interaction required', err);
+          });
+      });
+
+      qualitySelect.disabled = true;
+      qualitySelect.innerHTML = '<option>Native</option>';
+
+      startInactivityMonitor();
+      return;
+    }
+
+    // No HLS support at all
+    qualitySelect.disabled = true;
+    qualitySelect.innerHTML = '<option>No HLS support</option>';
+    setGlobalError('HLS is not supported in this browser.');
+    log('HLS not supported in this environment');
+  }
+
+async function reloadStreamFromOrigin(stream) {
+  showFooter(stream);
+  cancelStreamRetry(stream);
+  clearEnded(stream);
+  stream.ended = false;
+
+  if (
+    typeof chrome === 'undefined' ||
+    !chrome.runtime ||
+    !chrome.runtime.sendMessage
+  ) {
+    // No extension messaging available: just reload the current URL
+    initializeStreamPlayback(stream);
+    return;
+  }
+
+  let newUrl = null;
+
+  // Prefer per-tab lookup so we stay tied to the original source tab.
+  if (typeof stream.sourceTabId === 'number' && stream.sourceTabId >= 0) {
+    const resp = await new Promise((resolve) => {
+      chrome.runtime.sendMessage(
+        {
+          type: 'getLatestPlaylistForTab',
+          tabId: stream.sourceTabId
+        },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            log(
+              'reloadStreamFromOrigin (tab) message error',
+              chrome.runtime.lastError.message
+            );
+            resolve(null);
+          } else {
+            resolve(res);
+          }
+        }
+      );
+    });
+
+    if (resp && resp.ok && resp.playlistUrl) {
+      newUrl = resp.playlistUrl;
+    }
+  }
+
+  // If background didn’t give us anything, keep using the current URL.
+  if (newUrl) {
+    stream.url = newUrl;
+    stream.dom.urlInput.value = newUrl;
+  }
+
+  initializeStreamPlayback(stream);
+}
+
+
+  function addStream(url, originPageUrl, originHost, originTitle, sourceTabId) {
+    // Avoid exact duplicates by URL
+    const existing = streams.find((s) => s.url === url);
+    if (existing) {
+      log('Stream already added, ignoring duplicate', url);
+      return;
+    }
+
+    log('Adding stream', url);
+
+    let host = originHost;
+    if (!host && originPageUrl) {
+      try {
+        host = new URL(originPageUrl).host;
+      } catch (_) {
+        host = null;
+      }
+    }
+
+    const dom = createStreamCard(url, originTitle || host || 'Stream');
+    const stream = {
+      url,
+      originPageUrl: originPageUrl || null,
+      originHost: host || null,
+      originTitle: originTitle || null,
+      sourceTabId:
+        typeof sourceTabId === 'number' && !Number.isNaN(sourceTabId)
+          ? sourceTabId
+          : null,
+      dom,
+      hls: null,
+      usesNativeHls: false,
+      lastDataTime: Date.now(),
+      ended: false,
+      retryAttempts: 0,
+      retryTimeoutId: null,
+      footerHideTimer: null,
+      destroy: null
+    };
+
+    dom.removeBtn.addEventListener('click', () => {
+      if (stream.destroy) {
+        stream.destroy();
+      }
+    });
+
+    dom.reloadBtn.addEventListener('click', () => {
+      reloadStreamFromOrigin(stream);
+    });
+
+    dom.openSourceBtn.addEventListener('click', () => {
+      showFooter(stream);
+      const targetUrl =
+        stream.originPageUrl ||
+        (stream.originHost ? 'https://' + stream.originHost : null) ||
+        stream.url;
+      if (!targetUrl) return;
+
+      if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.create) {
+        chrome.tabs.create({ url: targetUrl });
+      } else {
+        window.open(targetUrl, '_blank');
+      }
+    });
+
+    stream.destroy = function () {
+      const idx = streams.indexOf(stream);
+      if (idx !== -1) {
+        streams.splice(idx, 1);
+      }
+
+      cancelStreamRetry(stream);
+      hideFooter(stream);
+
+      try {
+        if (stream.hls) {
+          stream.hls.destroy();
+        }
+      } catch (_) {
+        // ignore
+      }
+      stream.hls = null;
+
+      try {
+        if (dom.video) {
+          dom.video.pause();
+          dom.video.removeAttribute('src');
+          dom.video.load();
+        }
+      } catch (_) {
+        // ignore
+      }
+
+      if (dom.container.parentNode === gridEl) {
+        gridEl.removeChild(dom.container);
+      }
+
+      updateStreamCount();
+      if (streams.length === 0) {
+        clearLayoutFromSession();
+      } else {
+        saveLayoutToSession();
+      }
+    };
+
+    streams.push(stream);
+    setupDragAndDrop(stream);
+    setupFooterAutoHide(stream);
+    setupTitleScrolling(stream);
+    initializeStreamPlayback(stream);
+    updateStreamCount();
+    saveLayoutToSession();
+  }
+
+  function getInitialStreamFromQuery() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const src = params.get('src');
+      const origin = params.get('origin');
+      const originHost = params.get('originHost');
+      const originTitle = params.get('originTitle');
+      const sourceTabIdRaw = params.get('sourceTabId');
+
+      let sourceTabId = null;
+      if (sourceTabIdRaw != null) {
+        const n = Number(sourceTabIdRaw);
+        if (!Number.isNaN(n)) {
+          sourceTabId = n;
+        }
+      }
+
+      if (!src) return null;
+      return {
+        url: src,
+        originPageUrl: origin || null,
+        originHost: originHost || null,
+        originTitle: originTitle || null,
+        sourceTabId
+      };
+    } catch (err) {
+      log('Error parsing query params', err);
+      return null;
+    }
+  }
+
+  function initMessaging() {
+    if (
+      typeof chrome === 'undefined' ||
+      !chrome.runtime ||
+      !chrome.runtime.onMessage
+    ) {
+      return;
+    }
+
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'addStream' && msg.url) {
+        addStream(
+          msg.url,
+          msg.originPageUrl || null,
+          msg.originHost || null,
+          msg.originTitle || null,
+          typeof msg.sourceTabId === 'number' ? msg.sourceTabId : null
+        );
+        sendResponse && sendResponse({ ok: true });
+      }
+    });
+  }
+
+  const LAYOUT_STORAGE_KEY = 'hlsMultiPlayerLayout';
+
+  function saveLayoutToSession() {
+    try {
+      if (typeof sessionStorage === 'undefined') return;
+      const layout = streams.map((s) => ({
+        url: s.url,
+        originPageUrl: s.originPageUrl || null,
+        originHost: s.originHost || null,
+        originTitle: s.originTitle || null,
+        sourceTabId: typeof s.sourceTabId === 'number' ? s.sourceTabId : null
+      }));
+      sessionStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    } catch (e) {
+      log('Failed to save layout to sessionStorage', e);
+    }
+  }
+
+  function loadLayoutFromSession() {
+    try {
+      if (typeof sessionStorage === 'undefined') return null;
+      const raw = sessionStorage.getItem(LAYOUT_STORAGE_KEY);
+      if (!raw) return null;
+      const layout = JSON.parse(raw);
+      if (!Array.isArray(layout)) return null;
+      return layout;
+    } catch (e) {
+      log('Failed to load layout from sessionStorage', e);
+      return null;
+    }
+  }
+
+  function clearLayoutFromSession() {
+    try {
+      if (typeof sessionStorage === 'undefined') return;
+      sessionStorage.removeItem(LAYOUT_STORAGE_KEY);
+    } catch (e) {
+      log('Failed to clear layout from sessionStorage', e);
+    }
+  }
+
+  function exportLayout() {
+    try {
+      const layout = streams.map((s) => ({
+        url: s.url,
+        originPageUrl: s.originPageUrl || null,
+        originHost: s.originHost || null,
+        originTitle: s.originTitle || null,
+        sourceTabId: typeof s.sourceTabId === 'number' ? s.sourceTabId : null
+      }));
+      const json = JSON.stringify(layout, null, 2);
+      window.prompt('Copy this layout JSON to save it:', json);
+    } catch (e) {
+      alert('Failed to export layout: ' + e.message);
+    }
+  }
+
+  function importLayout() {
+    const text = window.prompt('Paste previously exported layout JSON:', '');
+    if (!text) return;
+    try {
+      const layout = JSON.parse(text);
+      if (!Array.isArray(layout)) {
+        throw new Error('Layout JSON must be an array');
+      }
+
+      // Destroy existing streams
+      const existing = streams.slice();
+      existing.forEach((s) => {
+        if (s.destroy) s.destroy();
+      });
+      streams.length = 0;
+      gridEl.innerHTML = '';
+
+      layout.forEach((item) => {
+        if (item && item.url) {
+          const n =
+            typeof item.sourceTabId === 'number'
+              ? item.sourceTabId
+              : Number(item.sourceTabId);
+          const sourceTabId = !Number.isNaN(n) ? n : null;
+          addStream(
+            item.url,
+            item.originPageUrl || null,
+            item.originHost || null,
+            item.originTitle || null,
+            sourceTabId
+          );
+        }
+      });
+    } catch (e) {
+      alert('Failed to import layout: ' + e.message);
+    }
+  }
+
+  async function init() {
+    await loadPlayerConfig();
+    initMessaging();
+
+    if (btnExport) {
+      btnExport.addEventListener('click', exportLayout);
+    }
+    if (btnImport) {
+      btnImport.addEventListener('click', importLayout);
+    }
+
+    const restoredLayout = loadLayoutFromSession();
+    if (restoredLayout && restoredLayout.length > 0) {
+      restoredLayout.forEach((item) => {
+        if (item && item.url) {
+          const n =
+            typeof item.sourceTabId === 'number'
+              ? item.sourceTabId
+              : Number(item.sourceTabId);
+          const sourceTabId = !Number.isNaN(n) ? n : null;
+          addStream(
+            item.url,
+            item.originPageUrl || null,
+            item.originHost || null,
+            item.originTitle || null,
+            sourceTabId
+          );
+        }
+      });
+    } else {
+      const initial = getInitialStreamFromQuery();
+      if (initial && initial.url) {
+        addStream(
+          initial.url,
+          initial.originPageUrl,
+          initial.originHost,
+          initial.originTitle,
+          initial.sourceTabId
+        );
+      } else {
+        updateStreamCount();
+      }
+    }
+
+
+    startInactivityMonitor();
+
+    window.addEventListener('beforeunload', () => {
+      streams.forEach((s) => {
+        try {
+          if (s.hls) s.hls.destroy();
+        } catch (_) {
+          // ignore
+        }
+      });
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

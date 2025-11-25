@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Universal HLS Multi-Player</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      background: #020617;
+      color: #e5e7eb;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      width: 100%;
+    }
+    #header {
+      padding: 8px 12px;
+      background: #020617;
+      border-bottom: 1px solid #111827;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 14px;
+      box-sizing: border-box;
+    }
+    #header-title {
+      font-weight: 600;
+      font-size: 14px;
+    }
+    #header-right {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+    }
+    #header-buttons {
+      display: flex;
+      gap: 6px;
+    }
+    .header-button {
+      border-radius: 999px;
+      border: 1px solid #4b5563;
+      background: #020617;
+      color: #e5e7eb;
+      font-size: 11px;
+      padding: 2px 8px;
+      cursor: pointer;
+    }
+    .header-button:hover {
+      border-color: #9ca3af;
+    }
+    #header-status-line {
+      font-size: 12px;
+    }
+    #global-status {
+      margin-right: 8px;
+      opacity: 0.85;
+    }
+    #error-global {
+      font-size: 12px;
+      color: #fecaca;
+    }
+
+    #grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      grid-auto-rows: minmax(180px, auto);
+      gap: 8px;
+      padding: 8px;
+      box-sizing: border-box;
+      background: #020617;
+    }
+
+    .stream {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 4px 10px rgba(0, 0, 0, 0.5);
+    }
+    .stream.dragging {
+      opacity: 0.6;
+    }
+    .stream.drag-over {
+      outline: 2px dashed #38bdf8;
+      outline-offset: -2px;
+    }
+
+    .stream-header {
+      padding: 2px 6px;
+      background: rgba(15, 23, 42, 0.95);
+      font-size: clamp(10px, 1.4vw, 13px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: text;
+    }
+    .stream-title-text {
+      display: inline-block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .stream-title-text.scrolling {
+      animation: stream-title-marquee 15s linear infinite;
+    }
+    @keyframes stream-title-marquee {
+      0% {
+        transform: translateX(0);
+      }
+      100% {
+        transform: translateX(-100%);
+      }
+    }
+
+    .stream video {
+      width: 100%;
+      height: 100%;
+      flex: 1;
+      background: #000;
+      object-fit: contain;
+    }
+
+    .stream-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 8px;
+      background: rgba(15, 23, 42, 0.95);
+      font-size: 11px;
+      box-sizing: border-box;
+      opacity: 0;
+      transform: translateY(100%);
+      pointer-events: none;
+      transition: opacity 0.2s ease-out, transform 0.2s ease-out;
+    }
+    .stream-footer.visible {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+    .stream-footer-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .stream-footer-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .stream-url-input {
+      flex: 1;
+      min-width: 120px;
+      max-width: 280px;
+      font-size: 11px;
+      padding: 2px 4px;
+      border-radius: 4px;
+      border: 1px solid #374151;
+      background: #020617;
+      color: #e5e7eb;
+      outline: none;
+      box-sizing: border-box;
+    }
+    .stream-url-input:focus {
+      border-color: #60a5fa;
+    }
+    .stream-quality {
+      background: #0f172a;
+      color: #e5e7eb;
+      border: 1px solid #1f2937;
+      border-radius: 4px;
+      padding: 2px 4px;
+      font-size: 11px;
+    }
+    .stream-button {
+      background: transparent;
+      border: 1px solid #4b5563;
+      color: #e5e7eb;
+      border-radius: 4px;
+      font-size: 11px;
+      padding: 2px 4px;
+      cursor: pointer;
+    }
+    .stream-button:hover {
+      border-color: #9ca3af;
+    }
+    .stream-button.danger {
+      border-color: #f87171;
+      color: #fecaca;
+    }
+    .badge {
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #0f766e;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      flex-shrink: 0;
+    }
+    .stream-ended-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      color: #f9fafb;
+      background: rgba(15, 23, 42, 0.7);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.2s ease-out;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+    }
+    .stream-ended-overlay.visible {
+      opacity: 1;
+    }
+
+    #footer {
+      padding: 4px 12px 8px;
+      background: #020617;
+      border-top: 1px solid #111827;
+      font-size: 10px;
+      opacity: 0.7;
+      box-sizing: border-box;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <header id="header">
+      <div id="header-title">Universal HLS Multi-Player</div>
+      <div id="header-right">
+        <div id="header-buttons">
+          <button id="btnExport" class="header-button">Export layout</button>
+          <button id="btnImport" class="header-button">Import layout</button>
+        </div>
+        <div id="header-status-line">
+          <span id="global-status">No streams yet</span>
+          <span id="error-global"></span>
+        </div>
+      </div>
+    </header>
+    <main id="grid"></main>
+    <footer id="footer">
+      Streams are muted by default so autoplay works reliably. You can unmute individual
+      videos from their controls.
+    </footer>
+  </div>
+
+  <script src="hls.min.js"></script>
+  <script src="player.js"></script>
+</body>
+</html>
