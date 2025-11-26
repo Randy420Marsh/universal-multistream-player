@@ -5,7 +5,8 @@
     multiPlayer: false,
     retryIntervalSeconds: 10,
     retryMaxAttempts: 3,
-    scrollTitlesOnHover: false
+    scrollTitlesOnHover: false,
+    maxGridColumns: 3
   };
 
   function $(id) {
@@ -27,6 +28,11 @@
         : DEFAULTS.retryMaxAttempts;
 
       $('scrollTitles').checked = !!items.scrollTitlesOnHover;
+
+      const maxCols = Number(items.maxGridColumns);
+      $('maxGridColumns').value = !Number.isNaN(maxCols)
+        ? Math.min(8, Math.max(1, maxCols))
+        : DEFAULTS.maxGridColumns;
     });
   }
 
@@ -43,12 +49,17 @@
 
     const scrollTitlesOnHover = $('scrollTitles').checked;
 
+    let maxGridColumns = Number($('maxGridColumns').value);
+    if (Number.isNaN(maxGridColumns)) maxGridColumns = DEFAULTS.maxGridColumns;
+    maxGridColumns = Math.min(8, Math.max(1, maxGridColumns));
+
     chrome.storage.sync.set(
       {
         multiPlayer,
         retryIntervalSeconds,
         retryMaxAttempts,
-        scrollTitlesOnHover
+        scrollTitlesOnHover,
+        maxGridColumns
       },
       () => {
         const status = $('status');

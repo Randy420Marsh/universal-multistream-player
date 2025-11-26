@@ -9,13 +9,21 @@
 
   const streams = [];
   let inactivityTimer = null;
+  let layoutObserver = null;
+  let layoutSyncTimer = null;
+  let lastLayoutSignature = '';
+  let urlInputCounter = 0;
 
   const config = {
     retryIntervalSeconds: 10,
     retryMaxAttempts: 3,
     scrollTitlesOnHover: false,
-    footerHideDelayMs: 5000
+    footerHideDelayMs: 5000,
+    maxGridColumns: 3
   };
+
+  const isTesting =
+    typeof window !== 'undefined' && window.__HLS_PLAYER_TESTING__ === true;
 
   function log(...args) {
     console.log('[HLSMulti:player]', ...args);
@@ -29,8 +37,32 @@
     globalErrorEl.textContent = text || '';
   }
 
+  function getActiveStreams() {
+    return streams.filter(
+      (s) => s && s.dom && s.dom.container && s.dom.container.isConnected
+    );
+  }
+
+  function getActiveStreamsInDomOrder() {
+    const connected = getActiveStreams();
+    if (!gridEl || connected.length === 0) return connected;
+
+    const ordered = Array.from(gridEl.children)
+      .map((child) => connected.find((s) => s.dom.container === child))
+      .filter(Boolean);
+
+    // Add any connected streams that are not currently in the DOM order list.
+    connected.forEach((s) => {
+      if (!ordered.includes(s)) {
+        ordered.push(s);
+      }
+    });
+
+    return ordered;
+  }
+
   function updateStreamCount() {
-    const count = streams.length;
+    const count = getActiveStreams().length;
     if (count === 0) {
       setGlobalStatus('No streams yet');
     } else if (count === 1) {
@@ -38,6 +70,8 @@
     } else {
       setGlobalStatus(`${count} streams (muted by default)`);
     }
+
+    applyGridLayout();
   }
 
   function loadPlayerConfig() {
@@ -54,7 +88,8 @@
         {
           retryIntervalSeconds: 10,
           retryMaxAttempts: 3,
-          scrollTitlesOnHover: false
+          scrollTitlesOnHover: false,
+          maxGridColumns: 3
         },
         (items) => {
           const interval = Number(items.retryIntervalSeconds);
@@ -66,10 +101,36 @@
             config.retryMaxAttempts = Math.min(5, Math.max(1, attempts));
           }
           config.scrollTitlesOnHover = !!items.scrollTitlesOnHover;
+
+          const cols = Number(items.maxGridColumns);
+          if (!Number.isNaN(cols)) {
+            config.maxGridColumns = Math.min(8, Math.max(1, cols));
+          }
+
+          applyGridLayout();
           resolve();
         }
       );
     });
+  }
+
+  function applyGridLayout() {
+    if (!gridEl) return;
+
+    const activeCount = getActiveStreams().length;
+    if (activeCount <= 1) {
+      gridEl.style.gridTemplateColumns = '1fr';
+      gridEl.style.gridAutoRows = '1fr';
+      return;
+    }
+
+    const cols = Math.min(
+      Math.max(2, Number.isFinite(config.maxGridColumns) ? config.maxGridColumns : 3),
+      activeCount
+    );
+
+    gridEl.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+    gridEl.style.gridAutoRows = 'minmax(180px, auto)';
   }
 
   function startInactivityMonitor() {
@@ -85,6 +146,40 @@
         }
       }
     }, 2000);
+  }
+
+  function refreshLayoutState() {
+    const ordered = getActiveStreamsInDomOrder();
+    const signature = ordered.map((s) => s.url).join('|');
+
+    if (signature !== lastLayoutSignature) {
+      streams.length = 0;
+      streams.push(...ordered);
+      lastLayoutSignature = signature;
+      updateStreamCount();
+      saveLayoutToSession();
+      return;
+    }
+
+    // Keep the grid sizing fresh even if nothing structural changed.
+    applyGridLayout();
+  }
+
+  function startLayoutTracking() {
+    if (!gridEl) return;
+
+    refreshLayoutState();
+
+    if (layoutObserver) {
+      layoutObserver.disconnect();
+    }
+    layoutObserver = new MutationObserver(() => refreshLayoutState());
+    layoutObserver.observe(gridEl, { childList: true });
+
+    if (layoutSyncTimer) {
+      clearInterval(layoutSyncTimer);
+    }
+    layoutSyncTimer = setInterval(refreshLayoutState, 2000);
   }
 
   function markStreamEnded(stream) {
@@ -261,6 +356,8 @@
     urlInput.className = 'stream-url-input';
     urlInput.type = 'text';
     urlInput.readOnly = true;
+    urlInput.name = 'stream-url';
+    urlInput.id = `stream-url-${++urlInputCounter}`;
     urlInput.value = url;
 
     footerLeft.appendChild(badge);
@@ -806,13 +903,7 @@ async function reloadStreamFromOrigin(stream) {
   function saveLayoutToSession() {
     try {
       if (typeof sessionStorage === 'undefined') return;
-      const layout = streams.map((s) => ({
-        url: s.url,
-        originPageUrl: s.originPageUrl || null,
-        originHost: s.originHost || null,
-        originTitle: s.originTitle || null,
-        sourceTabId: typeof s.sourceTabId === 'number' ? s.sourceTabId : null
-      }));
+      const layout = getLayoutSnapshot();
       sessionStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
     } catch (e) {
       log('Failed to save layout to sessionStorage', e);
@@ -844,13 +935,7 @@ async function reloadStreamFromOrigin(stream) {
 
   function exportLayout() {
     try {
-      const layout = streams.map((s) => ({
-        url: s.url,
-        originPageUrl: s.originPageUrl || null,
-        originHost: s.originHost || null,
-        originTitle: s.originTitle || null,
-        sourceTabId: typeof s.sourceTabId === 'number' ? s.sourceTabId : null
-      }));
+      const layout = getLayoutSnapshot();
       const json = JSON.stringify(layout, null, 2);
       window.prompt('Copy this layout JSON to save it:', json);
     } catch (e) {
@@ -858,39 +943,99 @@ async function reloadStreamFromOrigin(stream) {
     }
   }
 
+  function getLayoutSnapshot() {
+    return getActiveStreamsInDomOrder().map((s, index) => ({
+      url: s.url,
+      originPageUrl: s.originPageUrl || null,
+      originHost: s.originHost || null,
+      originTitle: s.originTitle || null,
+      sourceTabId: typeof s.sourceTabId === 'number' ? s.sourceTabId : null,
+      position: index
+    }));
+  }
+
+  function parseLayoutJSON(text) {
+    if (typeof text !== 'string') {
+      throw new Error('Layout JSON must be a string');
+    }
+
+    const layout = JSON.parse(text);
+    if (!Array.isArray(layout)) {
+      throw new Error('Layout JSON must be an array');
+    }
+    return layout;
+  }
+
+  function rebuildLayout(layout, options = {}) {
+    if (!Array.isArray(layout)) {
+      throw new Error('Layout JSON must be an array');
+    }
+
+    const {
+      addStreamFn = addStream,
+      streamStore = streams,
+      grid = gridEl
+    } = options;
+
+    const existing = streamStore.slice();
+    existing.forEach((s) => {
+      if (s && typeof s.destroy === 'function') s.destroy();
+    });
+    streamStore.length = 0;
+    if (grid) {
+      grid.innerHTML = '';
+    }
+
+    const sortedLayout = layout
+      .slice()
+      .sort((a, b) => {
+        const posA = Number.isFinite(a.position) ? a.position : Number.POSITIVE_INFINITY;
+        const posB = Number.isFinite(b.position) ? b.position : Number.POSITIVE_INFINITY;
+        return posA - posB;
+      });
+
+    sortedLayout.forEach((item) => {
+      if (!item || typeof item.url !== 'string') return;
+      const url = item.url.trim();
+      if (!url) return;
+
+      let sourceTabId = null;
+      if (typeof item.sourceTabId === 'number') {
+        sourceTabId = !Number.isNaN(item.sourceTabId) ? item.sourceTabId : null;
+      } else if (
+        typeof item.sourceTabId === 'string' &&
+        item.sourceTabId.trim() !== '' &&
+        !Number.isNaN(Number(item.sourceTabId))
+      ) {
+        sourceTabId = Number(item.sourceTabId);
+      }
+
+      addStreamFn(
+        url,
+        item.originPageUrl || null,
+        item.originHost || null,
+        item.originTitle || null,
+        sourceTabId
+      );
+    });
+
+    if (layout.length === 0) {
+      updateStreamCount();
+      clearLayoutFromSession();
+    }
+  }
+
+  function importLayoutFromText(text, options) {
+    const layout = parseLayoutJSON(text);
+    rebuildLayout(layout, options);
+    return layout;
+  }
+
   function importLayout() {
     const text = window.prompt('Paste previously exported layout JSON:', '');
     if (!text) return;
     try {
-      const layout = JSON.parse(text);
-      if (!Array.isArray(layout)) {
-        throw new Error('Layout JSON must be an array');
-      }
-
-      // Destroy existing streams
-      const existing = streams.slice();
-      existing.forEach((s) => {
-        if (s.destroy) s.destroy();
-      });
-      streams.length = 0;
-      gridEl.innerHTML = '';
-
-      layout.forEach((item) => {
-        if (item && item.url) {
-          const n =
-            typeof item.sourceTabId === 'number'
-              ? item.sourceTabId
-              : Number(item.sourceTabId);
-          const sourceTabId = !Number.isNaN(n) ? n : null;
-          addStream(
-            item.url,
-            item.originPageUrl || null,
-            item.originHost || null,
-            item.originTitle || null,
-            sourceTabId
-          );
-        }
-      });
+      importLayoutFromText(text);
     } catch (e) {
       alert('Failed to import layout: ' + e.message);
     }
@@ -942,8 +1087,15 @@ async function reloadStreamFromOrigin(stream) {
 
 
     startInactivityMonitor();
+    startLayoutTracking();
 
     window.addEventListener('beforeunload', () => {
+      if (layoutObserver) {
+        layoutObserver.disconnect();
+      }
+      if (layoutSyncTimer) {
+        clearInterval(layoutSyncTimer);
+      }
       streams.forEach((s) => {
         try {
           if (s.hls) s.hls.destroy();
@@ -954,9 +1106,26 @@ async function reloadStreamFromOrigin(stream) {
     });
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
+  const testApi = {
+    parseLayoutJSON,
+    rebuildLayout,
+    importLayoutFromText
+  };
+
+  if (typeof window !== 'undefined' && isTesting) {
+    window.__PLAYER_TESTING__ = testApi;
+    window.__PLAYER_TESTING_INIT__ = init;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = testApi;
+  }
+
+  if (!isTesting) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
   }
 })();
