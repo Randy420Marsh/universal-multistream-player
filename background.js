@@ -8,7 +8,7 @@ const latestByOriginHost = new Map();
 let playerTabId = null;
 
 const DEFAULT_OPTIONS = {
-  multiPlayer: false,
+  multiPlayer: true,
   retryIntervalSeconds: 10,
   retryMaxAttempts: 3,
   scrollTitlesOnHover: false

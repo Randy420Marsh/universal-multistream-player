@@ -2,7 +2,7 @@
 
 (function () {
   const DEFAULTS = {
-    multiPlayer: false,
+    multiPlayer: true,
     retryIntervalSeconds: 10,
     retryMaxAttempts: 3,
     scrollTitlesOnHover: false,

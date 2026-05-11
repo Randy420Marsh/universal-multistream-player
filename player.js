@@ -994,7 +994,24 @@ async function reloadStreamFromOrigin(stream) {
     try {
       const layout = getLayoutSnapshot();
       const json = JSON.stringify(layout, null, 2);
-      window.prompt('Copy this layout JSON to save it:', json);
+
+      // Try modern clipboard API first
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(json).then(() => {
+          const status = document.getElementById('global-status');
+          if (status) {
+            const original = status.textContent;
+            status.textContent = 'Layout copied to clipboard!';
+            setTimeout(() => { status.textContent = original || ''; }, 2000);
+          } else {
+            window.prompt('Layout JSON (copied to clipboard):', json);
+          }
+        }).catch(() => {
+          window.prompt('Copy this layout JSON to save it:', json);
+        });
+      } else {
+        window.prompt('Copy this layout JSON to save it:', json);
+      }
     } catch (e) {
       alert('Failed to export layout: ' + e.message);
     }
