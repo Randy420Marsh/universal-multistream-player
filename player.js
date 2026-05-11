@@ -14,13 +14,20 @@
   let lastLayoutSignature = '';
   let urlInputCounter = 0;
 
+  // Layout model:
+  //   maxColumns / maxRows can each be 'auto' or a number 1..MAX_GRID_DIM.
+  //   AT MOST ONE of the two may be pinned to a number at any time — the
+  //   options UI enforces this. When one is pinned, the other dimension
+  //   grows to fit. When both are 'auto', smart aspect-aware tiling kicks in.
+  const MAX_GRID_DIM = 10;
+
   const config = {
     retryIntervalSeconds: 10,
     retryMaxAttempts: 3,
     scrollTitlesOnHover: false,
     footerHideDelayMs: 5000,
-    maxGridColumns: 3,
-    layoutMode: 'manual'
+    maxColumns: 'auto',
+    maxRows: 'auto'
   };
 
   const isTesting =
@@ -75,6 +82,60 @@
     applyGridLayout();
   }
 
+  /**
+   * Coerces a stored layout-dimension value into either 'auto' or an integer
+   * in [1, MAX_GRID_DIM]. Anything that isn't 'auto' or a finite number /
+   * numeric string collapses to 'auto'.
+   */
+  function normalizeGridDimension(value) {
+    if (value === 'auto') return 'auto';
+    if (value === null || value === undefined) return 'auto';
+    if (typeof value !== 'number' && typeof value !== 'string') return 'auto';
+    if (typeof value === 'string' && value.trim() === '') return 'auto';
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 'auto';
+    return Math.min(MAX_GRID_DIM, Math.max(1, Math.floor(n)));
+  }
+
+  /**
+   * Translates the four possible storage shapes into the new
+   * { maxColumns, maxRows } pair.
+   *
+   *  - Fresh storage with new keys                  → use as-is
+   *  - Legacy storage (layoutMode + maxGridColumns) → migrate:
+   *      layoutMode === 'auto'   → { maxColumns: 'auto', maxRows: 'auto' }
+   *      layoutMode === 'manual' → { maxColumns: <N>,     maxRows: 'auto' }
+   *  - Anything else / empty                         → both 'auto'
+   *
+   * Invariant: at most one of the two is a number. If somehow both arrive as
+   * numbers (corrupt storage), we force maxRows back to 'auto' — the column
+   * pin wins because that's by far the more common use case.
+   */
+  function migrateLayoutOptions(items) {
+    let maxColumns;
+    let maxRows;
+
+    const hasNewKeys = 'maxColumns' in items || 'maxRows' in items;
+    if (hasNewKeys) {
+      maxColumns = normalizeGridDimension(items.maxColumns);
+      maxRows = normalizeGridDimension(items.maxRows);
+    } else if (items.layoutMode === 'auto') {
+      maxColumns = 'auto';
+      maxRows = 'auto';
+    } else if (items.layoutMode === 'manual') {
+      maxColumns = normalizeGridDimension(items.maxGridColumns);
+      maxRows = 'auto';
+    } else {
+      maxColumns = 'auto';
+      maxRows = 'auto';
+    }
+
+    if (maxColumns !== 'auto' && maxRows !== 'auto') {
+      maxRows = 'auto';
+    }
+    return { maxColumns, maxRows };
+  }
+
   function loadPlayerConfig() {
     return new Promise((resolve) => {
       if (
@@ -90,8 +151,12 @@
           retryIntervalSeconds: 10,
           retryMaxAttempts: 3,
           scrollTitlesOnHover: false,
-          maxGridColumns: 3,
-          layoutMode: 'manual'
+          // New keys (preferred):
+          maxColumns: 'auto',
+          maxRows: 'auto',
+          // Legacy keys (used as fallback during migration):
+          maxGridColumns: undefined,
+          layoutMode: undefined
         },
         (items) => {
           const interval = Number(items.retryIntervalSeconds);
@@ -104,12 +169,9 @@
           }
           config.scrollTitlesOnHover = !!items.scrollTitlesOnHover;
 
-          const cols = Number(items.maxGridColumns);
-          if (!Number.isNaN(cols)) {
-            config.maxGridColumns = Math.min(8, Math.max(1, cols));
-          }
-
-          config.layoutMode = items.layoutMode === 'auto' ? 'auto' : 'manual';
+          const { maxColumns, maxRows } = migrateLayoutOptions(items);
+          config.maxColumns = maxColumns;
+          config.maxRows = maxRows;
 
           applyGridLayout();
           resolve();
@@ -118,44 +180,133 @@
     });
   }
 
+  /**
+   * Listens for live changes to the relevant `chrome.storage.sync` keys and
+   * re-applies the grid layout without requiring a page reload. The options
+   * page writes to storage; this handler picks up the change in every open
+   * player tab.
+   */
+  function watchPlayerConfigChanges() {
+    if (
+      typeof chrome === 'undefined' ||
+      !chrome.storage ||
+      !chrome.storage.onChanged
+    ) return;
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'sync') return;
+      const relevant = [
+        'maxColumns', 'maxRows',
+        'maxGridColumns', 'layoutMode',
+        'scrollTitlesOnHover',
+        'retryIntervalSeconds', 'retryMaxAttempts'
+      ];
+      if (!relevant.some((k) => k in changes)) return;
+      log('Player config changed in storage \u2014 re-applying');
+      loadPlayerConfig();
+    });
+  }
+
+  /**
+   * Pure layout computation. Decides how many columns and rows the grid
+   * should have, and which dimension (if any) should be expressed as a
+   * fixed `grid-template-rows` (filling the available height) versus an
+   * `grid-auto-rows` (growing naturally and scrolling).
+   *
+   * Exposed for unit testing — the DOM-touching wrapper `applyGridLayout`
+   * just calls this and applies CSS.
+   *
+   *   activeCount       — number of streams in the grid (≥ 0)
+   *   maxColumns        — 'auto' or integer 1..MAX_GRID_DIM
+   *   maxRows           — 'auto' or integer 1..MAX_GRID_DIM
+   *   viewport.width    — grid container width in px (or window width)
+   *   viewport.height   — grid container height in px (or window height)
+   *
+   * Returns:
+   *   { cols, rows, fillRows }
+   *     fillRows: true when rows are pinned and should distribute the
+   *               available height evenly via grid-template-rows;
+   *               false when rows should grow naturally via grid-auto-rows.
+   */
+  function computeGridDimensions({ activeCount, maxColumns, maxRows, viewport }) {
+    if (activeCount <= 0) {
+      return { cols: 1, rows: 1, fillRows: false };
+    }
+    if (activeCount === 1) {
+      // A lone stream always fills the grid. fillRows=true so the single cell
+      // stretches to fill the available height (matches old behaviour).
+      return { cols: 1, rows: 1, fillRows: true };
+    }
+
+    const colsPinned = maxColumns !== 'auto';
+    const rowsPinned = maxRows !== 'auto';
+
+    let cols;
+    let rows;
+    let fillRows;
+
+    if (!colsPinned && !rowsPinned) {
+      // Smart auto-tiling. Use the viewport aspect to pick column count.
+      const width = (viewport && viewport.width) || 1;
+      const height = (viewport && viewport.height) || 1;
+      const isPortrait = height > width * 1.2;
+
+      if (isPortrait) {
+        cols = Math.min(2, Math.ceil(Math.sqrt(activeCount)));
+      } else {
+        cols = Math.ceil(Math.sqrt(activeCount));
+        if (activeCount <= 4) cols = Math.min(cols, 2);
+        if (activeCount <= 9) cols = Math.min(cols, 3);
+      }
+      cols = Math.min(MAX_GRID_DIM, Math.max(1, cols));
+      rows = Math.ceil(activeCount / cols);
+      fillRows = false;
+    } else if (colsPinned && !rowsPinned) {
+      // User pinned columns — e.g. "1 column, rows grow" (portrait stack).
+      cols = Math.max(1, Math.min(maxColumns, activeCount));
+      rows = Math.ceil(activeCount / cols);
+      fillRows = false;
+    } else if (!colsPinned && rowsPinned) {
+      // User pinned rows — e.g. "1 row, columns grow" (wide-monitor strip).
+      rows = Math.max(1, Math.min(maxRows, activeCount));
+      cols = Math.ceil(activeCount / rows);
+      fillRows = true;
+    } else {
+      // Defensive: UI prevents both being pinned, but if storage was edited
+      // manually we still produce a sensible grid (column pin wins).
+      cols = Math.max(1, Math.min(maxColumns, activeCount));
+      rows = Math.max(1, Math.min(maxRows, Math.ceil(activeCount / cols)));
+      fillRows = true;
+    }
+
+    return { cols, rows, fillRows };
+  }
+
   function applyGridLayout() {
     if (!gridEl) return;
 
     const activeCount = getActiveStreams().length;
-    if (activeCount <= 1) {
-      gridEl.style.gridTemplateColumns = '1fr';
-      gridEl.style.gridAutoRows = '1fr';
-      return;
-    }
-
-    let cols;
-
-    if (config.layoutMode === 'auto') {
-      // Smart auto-tiling based on viewport and stream count
-      const containerWidth = gridEl.clientWidth || window.innerWidth;
-      const containerHeight = gridEl.clientHeight || window.innerHeight;
-      const isPortrait = containerHeight > containerWidth * 1.2;
-
-      if (isPortrait) {
-        // Portrait: prefer more rows, fewer columns
-        cols = Math.min(2, Math.ceil(Math.sqrt(activeCount)));
-      } else {
-        // Landscape: balanced grid
-        cols = Math.ceil(Math.sqrt(activeCount));
-        // Cap columns reasonably
-        if (activeCount <= 4) cols = Math.min(cols, 2);
-        if (activeCount <= 9) cols = Math.min(cols, 3);
+    const { cols, rows, fillRows } = computeGridDimensions({
+      activeCount,
+      maxColumns: config.maxColumns,
+      maxRows: config.maxRows,
+      viewport: {
+        width: gridEl.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0),
+        height: gridEl.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 0)
       }
-    } else {
-      // Manual mode
-      cols = Math.min(
-        Math.max(2, Number.isFinite(config.maxGridColumns) ? config.maxGridColumns : 3),
-        activeCount
-      );
-    }
+    });
 
     gridEl.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
-    gridEl.style.gridAutoRows = 'minmax(180px, auto)';
+
+    if (fillRows) {
+      // Distribute available height evenly across the pinned row count.
+      gridEl.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
+      gridEl.style.gridAutoRows = '';
+    } else {
+      // Rows grow naturally; container scrolls if they overflow.
+      gridEl.style.gridTemplateRows = '';
+      gridEl.style.gridAutoRows = 'minmax(180px, auto)';
+    }
   }
 
   /**
@@ -1337,6 +1488,7 @@
 
   async function init() {
     await loadPlayerConfig();
+    watchPlayerConfigChanges();
     initMessaging();
 
     if (btnExport) {
@@ -1420,7 +1572,11 @@
     base64UrlDecode,
     parsePlaylistUrlExpiry,
     isPlaylistUrlExpired,
-    populateAudioTracks
+    populateAudioTracks,
+    computeGridDimensions,
+    migrateLayoutOptions,
+    normalizeGridDimension,
+    MAX_GRID_DIM
   };
 
   if (typeof window !== 'undefined' && isTesting) {

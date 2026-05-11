@@ -16,7 +16,14 @@ and playing many of them simultaneously in a single multi-stream grid player.
     asking the user to refresh the page so the master playlist can be captured
 - **Generic support** for any other site — whatever .m3u8 is captured will be played
 - **Multi-stream grid** — watch many streams side-by-side in one tab (default)
-- **Auto or manual grid layout** — auto-tiling recomputes on viewport resize
+- **Flexible grid layout** — pin either a **max columns** OR a **max rows** value
+  (or leave both on Auto for aspect-aware smart tiling). Layout updates live
+  when you save the options page — no reload needed.
+  - `Max columns = 1` → single column stack, each stream uses full width
+    (great for portrait monitors)
+  - `Max rows = 1` → single horizontal strip of streams
+    (great for a thumbnail row at the top of a wide monitor)
+  - Both Auto → smart aspect-aware tiling that recomputes on viewport resize
 - **Drag-and-drop** stream reordering
 - **Per-stream quality and audio-track selectors**
 - **Inactivity detection** with configurable auto-retry; reload always re-fetches

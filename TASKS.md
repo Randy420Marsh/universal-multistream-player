@@ -52,6 +52,38 @@ All items below have been delivered in the v1.5.0 series of commits.
   token format we recognise (Kick JWT, Twitch JSON). Other sites pass
   through unchanged.
 
+### Layout overhaul (max-columns / max-rows model)
+- [x] **Replaced `Layout mode` (manual/auto) + `Max columns` with a pair
+      of dropdowns:** `Max columns` and `Max rows`, each `Auto` or `1–10`
+- [x] **One-or-none-pinned invariant** — choosing a number for one
+      dimension immediately resets the other to `Auto` in the UI
+      (instant feedback); the invariant is also re-enforced on save
+      and on read in case storage was edited manually
+- [x] **New layout algorithm** (`computeGridDimensions`) — pure function,
+      heavily unit-tested:
+      - column-pinned → cols fixed, rows grow naturally (scroll if needed)
+      - row-pinned    → rows fixed at full height (`gridTemplateRows`),
+                        cols grow to fit all streams
+      - both auto    → aspect-aware sqrt tiling
+- [x] **Live updates** — `chrome.storage.onChanged` listener in `player.js`
+      re-applies the layout immediately when the options page is saved;
+      no page reload required
+- [x] **Migration from legacy keys** — `layoutMode: 'auto'` → both auto;
+      `layoutMode: 'manual', maxGridColumns: N` → column-pin N. Old
+      keys are removed from storage on next save.
+- [x] **`__tests__/computeGridDimensions.test.js`** covers every layout
+      permutation, plus `normalizeGridDimension` and `migrateLayoutOptions`
+      (24 new tests; 100 total)
+
+### Known use cases enabled by the new layout model
+- **Portrait monitor, single column** — set `Max columns = 1`. Streams
+  stack vertically and each one uses the full canvas width.
+- **Wide-monitor thumbnail strip** — set `Max rows = 1`. Streams sit
+  side-by-side in a single row that fills the available height.
+- **General-purpose tiling** — leave both on `Auto`. The grid picks a
+  sensible NxM based on viewport aspect ratio and stream count, and
+  re-tiles on window resize.
+
 ---
 
 ## Original follow-up tasks (completed earlier)
