@@ -159,15 +159,54 @@
   }
 
   /**
-   * Tries to convert a specific rendition URL into the master playlist URL.
-   * Works for Chaturbate-style URLs where audio is defined in the master.
+   * Tries to convert a specific rendition URL into the master playlist URL,
+   * or confirms the URL is already a master playlist.
+   *
+   * Returns the (possibly rewritten) master URL, or null if we should use
+   * the URL as-is (already optimal / unknown pattern).
+   *
+   * Supported sites:
+   *  - Chaturbate : /chunklist_*_video_* → /llhls.m3u8
+   *  - Kick (Amazon IVS): *.playback.live-video.net/api/video/v1/*.m3u8 — already master ✓
+   *  - Twitch renditions: *.playlist.ttvnw.net/v1/playlist/[opaque].m3u8
+   *      → cannot reconstruct master (token is opaque); use rendition as-is
+   *  - Twitch master: usher.ttvnw.net — already master ✓
    */
   function getMasterPlaylistUrl(url) {
     try {
       const u = new URL(url);
+      const host = u.hostname.toLowerCase();
       const pathname = u.pathname;
+      const pathLower = pathname.toLowerCase();
 
-      // Chaturbate pattern: chunklist_*_video_* → llhls.m3u8
+      // ── Kick / Amazon IVS ──────────────────────────────────────────────────
+      // Master URL: *.playback.live-video.net/api/video/v1/…channel….m3u8
+      // Already a master playlist — pass through unchanged.
+      if (host.endsWith('.playback.live-video.net') && pathLower.startsWith('/api/video/v1/')) {
+        return null; // already ideal
+      }
+
+      // Kick rendition: *.playlist.live-video.net/v1/playlist/[opaque].m3u8
+      // The token is opaque — we cannot reconstruct the master URL from this.
+      // Return null so the rendition itself is used (HLS.js can still play it).
+      if (host.endsWith('.playlist.live-video.net') && pathLower.startsWith('/v1/playlist/')) {
+        return null;
+      }
+
+      // ── Twitch ─────────────────────────────────────────────────────────────
+      // Master URL: usher.ttvnw.net — already a master playlist.
+      if (host === 'usher.ttvnw.net') {
+        return null; // already ideal
+      }
+
+      // Twitch rendition: *.playlist.ttvnw.net/v1/playlist/[opaque].m3u8
+      // Opaque token — cannot reconstruct master.
+      if (host.endsWith('.playlist.ttvnw.net') && pathLower.startsWith('/v1/playlist/')) {
+        return null;
+      }
+
+      // ── Chaturbate ─────────────────────────────────────────────────────────
+      // Rendition pattern: /chunklist_*_video_* → master: /llhls.m3u8
       if (pathname.includes('/chunklist_') && pathname.includes('_video_')) {
         const newPath = pathname.replace(/\/chunklist_[^/]+/, '/llhls.m3u8');
         if (newPath !== pathname) {
@@ -176,7 +215,7 @@
         }
       }
 
-      // Generic fallback
+      // Generic chunklist fallback (other Chaturbate-like CDNs)
       if (pathname.includes('chunklist') && !pathname.endsWith('/llhls.m3u8')) {
         const parts = pathname.split('/');
         const last = parts[parts.length - 1];

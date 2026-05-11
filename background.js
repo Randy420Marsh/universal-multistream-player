@@ -7,6 +7,66 @@ const playlistsByTab = new Map();
 const latestByOriginHost = new Map();
 let playerTabId = null;
 
+/**
+ * Returns a numeric "rank" for an HLS URL — higher = more preferred (master > rendition).
+ * We prefer to store the master/top-level playlist rather than a rendition.
+ *
+ * Ranking heuristics:
+ *  3 – Kick master  (*.playback.live-video.net/api/video/v1/…channel….m3u8)
+ *  3 – Twitch master (usher.ttvnw.net/…)
+ *  2 – Generic master-looking path (contains no opaque rendition markers)
+ *  1 – Known rendition patterns (playlist.live-video.net, playlist.ttvnw.net,
+ *       chunklist, llhls.m3u8, index.m3u8 …)
+ *  0 – Fallback / unknown
+ */
+function scorePlaylistUrl(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+
+    // Kick / Amazon IVS master playlists
+    // e.g. fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/…channel….m3u8
+    if (host.endsWith('.playback.live-video.net') && path.startsWith('/api/video/v1/')) {
+      return 3;
+    }
+
+    // Twitch usher (master playlist — requires browser auth headers)
+    if (host === 'usher.ttvnw.net') {
+      return 3;
+    }
+
+    // Chaturbate master (llhls.m3u8 at the root of a stream path)
+    if (path.endsWith('/llhls.m3u8')) {
+      return 2;
+    }
+
+    // Known rendition/sub-playlist patterns → low score
+    // Kick renditions:   *.playlist.live-video.net/v1/playlist/…
+    // Twitch renditions: *.playlist.ttvnw.net/v1/playlist/…
+    if (
+      (host.endsWith('.playlist.live-video.net') || host.endsWith('.playlist.ttvnw.net')) &&
+      path.startsWith('/v1/playlist/')
+    ) {
+      return 1;
+    }
+
+    // Chaturbate chunklist renditions
+    if (path.includes('/chunklist')) {
+      return 1;
+    }
+
+    // Generic: treat index.m3u8 / variant.m3u8 at the same level as a master
+    if (path.endsWith('/index.m3u8') || path.endsWith('/master.m3u8') || path.endsWith('/variant.m3u8')) {
+      return 2;
+    }
+
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
 const DEFAULT_OPTIONS = {
   multiPlayer: true,
   retryIntervalSeconds: 10,
@@ -82,22 +142,34 @@ chrome.webRequest.onCompleted.addListener(
         }
       }
 
-      // Store per-tab info (now includes originHost / originUrl)
-      playlistsByTab.set(details.tabId, {
-        url: details.url,
-        seenAt: now,
-        originHost,
-        originUrl
-      });
+      const incomingScore = scorePlaylistUrl(details.url);
+      const existing = playlistsByTab.get(details.tabId);
+      const existingScore = existing ? scorePlaylistUrl(existing.url) : -1;
+
+      // Only replace the stored URL if the new one is at least as good a candidate.
+      // This ensures a master playlist (score 3) is never overwritten by a rendition
+      // (score 1) that arrives later.
+      if (incomingScore >= existingScore) {
+        playlistsByTab.set(details.tabId, {
+          url: details.url,
+          seenAt: now,
+          originHost,
+          originUrl
+        });
+      }
 
       // Also track latest by origin host (for rare cases / fallback)
       if (originHost) {
-        latestByOriginHost.set(originHost, {
-          playlistUrl: details.url,
-          originUrl,
-          tabId: details.tabId,
-          seenAt: now
-        });
+        const latestEntry = latestByOriginHost.get(originHost);
+        const latestScore = latestEntry ? scorePlaylistUrl(latestEntry.playlistUrl) : -1;
+        if (incomingScore >= latestScore) {
+          latestByOriginHost.set(originHost, {
+            playlistUrl: details.url,
+            originUrl,
+            tabId: details.tabId,
+            seenAt: now
+          });
+        }
       }
 
       log('Captured HLS playlist', {
