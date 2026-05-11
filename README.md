@@ -1,14 +1,28 @@
 # Universal HLS Multi-Stream Player
 
-A Chrome extension for playing multiple HLS (.m3u8) streams simultaneously in a customizable grid layout.
+A Chrome extension (Manifest V3) for capturing HLS (.m3u8) streams from any website
+and playing many of them simultaneously in a single multi-stream grid player.
 
 ## Features
 
-- Capture HLS playlists from any website
-- Play multiple streams side-by-side in **one tab** (default)
-- Configurable grid layout and retry behavior
-- Title scrolling on hover
-- Import/export stream layouts
+- **Universal capture** — detects HLS playlists on any site via the `webRequest` API
+- **First-class support** for Kick.com, Twitch, and Chaturbate:
+  - Master playlist URLs are preferred over single-quality renditions (so quality
+    switching and language selection work properly)
+  - Twitch `audio_only` rendition is hidden from the quality selector
+  - Token expiry (Kick JWT, Twitch JSON token) is detected up-front and the URL
+    is refreshed from the source tab before playback is attempted
+  - On these known platforms the extension refuses to open with only a rendition,
+    asking the user to refresh the page so the master playlist can be captured
+- **Generic support** for any other site — whatever .m3u8 is captured will be played
+- **Multi-stream grid** — watch many streams side-by-side in one tab (default)
+- **Auto or manual grid layout** — auto-tiling recomputes on viewport resize
+- **Drag-and-drop** stream reordering
+- **Per-stream quality and audio-track selectors**
+- **Inactivity detection** with configurable auto-retry; reload always re-fetches
+  the freshest URL (and a fresh auth token) from the original source tab
+- **Layout import/export** with clipboard support
+- **Session persistence** — layout survives page reload
 
 ## Development
 

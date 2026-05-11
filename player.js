@@ -232,6 +232,129 @@
   }
 
   /**
+   * Decodes a base64url string (used by JWTs). Throws on malformed input.
+   */
+  function base64UrlDecode(str) {
+    if (typeof str !== 'string') throw new TypeError('base64UrlDecode expects a string');
+    let s = str.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = s.length % 4;
+    if (pad === 2) s += '==';
+    else if (pad === 3) s += '=';
+    else if (pad !== 0) throw new Error('invalid base64url string');
+    return atob(s);
+  }
+
+  /**
+   * Parses the expiry timestamp out of a Kick or Twitch playlist URL.
+   *
+   * Kick / Amazon IVS:
+   *   ?token=<JWT>   (header.payload.signature, base64url encoded)
+   *   payload.exp is a Unix-seconds timestamp.
+   *
+   * Twitch:
+   *   ?token=<URL-encoded JSON>
+   *   payload.expires is a Unix-seconds timestamp.
+   *
+   * Returns { platform, expiresAt (ms since epoch) } when known, otherwise null.
+   */
+  function parsePlaylistUrlExpiry(url) {
+    try {
+      const u = new URL(url);
+      const host = u.hostname.toLowerCase();
+      const token = u.searchParams.get('token');
+      if (!token) return null;
+
+      // Kick / Amazon IVS — JWT
+      if (
+        host.endsWith('.playback.live-video.net') ||
+        host.endsWith('.playlist.live-video.net')
+      ) {
+        const parts = token.split('.');
+        if (parts.length !== 3) return null;
+        const payload = JSON.parse(base64UrlDecode(parts[1]));
+        if (typeof payload.exp === 'number') {
+          return { platform: 'kick', expiresAt: payload.exp * 1000 };
+        }
+        return null;
+      }
+
+      // Twitch — URL-encoded JSON
+      if (host === 'usher.ttvnw.net' || host.endsWith('.playlist.ttvnw.net')) {
+        const payload = JSON.parse(token);
+        if (typeof payload.expires === 'number') {
+          return { platform: 'twitch', expiresAt: payload.expires * 1000 };
+        }
+        return null;
+      }
+    } catch {
+      // ignore parsing errors — treat as unknown
+    }
+    return null;
+  }
+
+  /**
+   * Returns true when the playlist URL's token has already expired, or is
+   * within `graceMs` of expiring. Returns false for unknown / non-tokenized
+   * URLs so we don't accidentally block valid streams.
+   */
+  function isPlaylistUrlExpired(url, nowMs, graceMs) {
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const grace = typeof graceMs === 'number' ? graceMs : 5000;
+    const info = parsePlaylistUrlExpiry(url);
+    if (!info) return false;
+    return info.expiresAt <= now + grace;
+  }
+
+  /**
+   * Asks the background service worker for the latest captured playlist URL
+   * for this stream's source tab (preferred) or origin host (fallback).
+   * Returns the new URL string, or null if nothing newer is available.
+   *
+   * This is the shared building block used by both pre-flight expiry refresh
+   * and the explicit Reload / retry paths — so all three resume strategies
+   * end up loading the freshest master playlist URL from the same source tab.
+   */
+  async function fetchLatestPlaylistUrlFromBackground(stream) {
+    if (
+      typeof chrome === 'undefined' ||
+      !chrome.runtime ||
+      !chrome.runtime.sendMessage
+    ) {
+      return null;
+    }
+
+    const ask = (message) =>
+      new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage(message, (res) => {
+            if (chrome.runtime.lastError) {
+              log('fetchLatestPlaylistUrlFromBackground error', chrome.runtime.lastError.message);
+              resolve(null);
+            } else {
+              resolve(res);
+            }
+          });
+        } catch (err) {
+          log('fetchLatestPlaylistUrlFromBackground threw', err);
+          resolve(null);
+        }
+      });
+
+    let resp = null;
+
+    if (typeof stream.sourceTabId === 'number' && stream.sourceTabId >= 0) {
+      resp = await ask({ type: 'getLatestPlaylistForTab', tabId: stream.sourceTabId });
+    }
+
+    if ((!resp || !resp.ok) && stream.originHost) {
+      resp = await ask({ type: 'getLatestPlaylistForOrigin', originHost: stream.originHost });
+    }
+
+    if (!resp || !resp.ok || !resp.playlistUrl) return null;
+    return resp.playlistUrl;
+  }
+
+  /**
    * Filters out audio-only renditions from a list of HLS quality levels.
    *
    * Some sites (notably Twitch) include an `audio_only` variant in the master
@@ -423,71 +546,12 @@
   }
 
   async function retryCheckForStream(stream) {
-    if (
-      typeof chrome === 'undefined' ||
-      !chrome.runtime ||
-      !chrome.runtime.sendMessage
-    ) {
-      return false;
-    }
+    const newUrl = await fetchLatestPlaylistUrlFromBackground(stream);
+    if (!newUrl) return false;
+    if (stream.destroyed) return false;
 
-    let resp = null;
-
-    // Prefer per-tab lookup if we know the source tab
-    if (typeof stream.sourceTabId === 'number' && stream.sourceTabId >= 0) {
-      resp = await new Promise((resolve) => {
-        chrome.runtime.sendMessage(
-          {
-            type: 'getLatestPlaylistForTab',
-            tabId: stream.sourceTabId
-          },
-          (res) => {
-            if (chrome.runtime.lastError) {
-              log(
-                'retryCheckForStream (tab) message error',
-                chrome.runtime.lastError.message
-              );
-              resolve(null);
-            } else {
-              resolve(res);
-            }
-          }
-        );
-      });
-    }
-
-    if ((!resp || !resp.ok) && stream.originHost) {
-      resp = await new Promise((resolve) => {
-        chrome.runtime.sendMessage(
-          {
-            type: 'getLatestPlaylistForOrigin',
-            originHost: stream.originHost
-          },
-          (res) => {
-            if (chrome.runtime.lastError) {
-              log(
-                'retryCheckForStream (origin) message error',
-                chrome.runtime.lastError.message
-              );
-              resolve(null);
-            } else {
-              resolve(res);
-            }
-          }
-        );
-      });
-    }
-
-    if (!resp || !resp.ok || !resp.playlistUrl) {
-      return false;
-    }
-
-    if (stream.destroyed) {
-      return false;
-    }
-
-    stream.url = resp.playlistUrl;
-    stream.dom.urlInput.value = resp.playlistUrl;
+    stream.url = newUrl;
+    stream.dom.urlInput.value = newUrl;
 
     initializeStreamPlayback(stream);
     return true;
@@ -737,7 +801,7 @@
   }
 
 
-  function initializeStreamPlayback(stream) {
+  async function initializeStreamPlayback(stream) {
     const { video, qualitySelect } = stream.dom;
 
     cancelStreamRetry(stream);
@@ -745,6 +809,26 @@
 
     stream.lastDataTime = Date.now();
     stream.ended = false;
+
+    // Pre-flight: if the URL token has expired (Kick JWT, Twitch JSON token),
+    // try to grab a fresh URL from the source tab before we waste time on a
+    // load that's guaranteed to 403.
+    if (isPlaylistUrlExpired(stream.url)) {
+      log('Stream URL token is expired or near-expiry, refreshing from origin', stream.url);
+      try {
+        const refreshed = await fetchLatestPlaylistUrlFromBackground(stream);
+        if (refreshed && refreshed !== stream.url && !isPlaylistUrlExpired(refreshed)) {
+          stream.url = refreshed;
+          if (stream.dom.urlInput) stream.dom.urlInput.value = refreshed;
+          log('Pre-flight refresh succeeded', refreshed);
+        } else if (!refreshed) {
+          log('Pre-flight refresh: background has no newer URL; trying current URL anyway');
+        }
+      } catch (err) {
+        log('Pre-flight refresh threw', err);
+      }
+      if (stream.destroyed) return;
+    }
 
     // Reset UI
     qualitySelect.disabled = true;
@@ -899,89 +983,24 @@
     log('HLS not supported in this environment');
   }
 
-async function reloadStreamFromOrigin(stream) {
-  showFooter(stream);
-  cancelStreamRetry(stream);
-  clearEnded(stream);
-  stream.ended = false;
+  async function reloadStreamFromOrigin(stream) {
+    showFooter(stream);
+    cancelStreamRetry(stream);
+    clearEnded(stream);
+    stream.ended = false;
 
-  if (
-    typeof chrome === 'undefined' ||
-    !chrome.runtime ||
-    !chrome.runtime.sendMessage
-  ) {
-    // No extension messaging available: just reload the current URL
+    const newUrl = await fetchLatestPlaylistUrlFromBackground(stream);
+
+    if (stream.destroyed) return;
+
+    // If background didn't give us anything, keep using the current URL.
+    if (newUrl) {
+      stream.url = newUrl;
+      stream.dom.urlInput.value = newUrl;
+    }
+
     initializeStreamPlayback(stream);
-    return;
   }
-
-  let newUrl = null;
-
-  // Prefer per-tab lookup so we stay tied to the original source tab.
-  if (typeof stream.sourceTabId === 'number' && stream.sourceTabId >= 0) {
-    const resp = await new Promise((resolve) => {
-      chrome.runtime.sendMessage(
-        {
-          type: 'getLatestPlaylistForTab',
-          tabId: stream.sourceTabId
-        },
-        (res) => {
-          if (chrome.runtime.lastError) {
-            log(
-              'reloadStreamFromOrigin (tab) message error',
-              chrome.runtime.lastError.message
-            );
-            resolve(null);
-          } else {
-            resolve(res);
-          }
-        }
-      );
-    });
-
-    if (resp && resp.ok && resp.playlistUrl) {
-      newUrl = resp.playlistUrl;
-    }
-  }
-
-  if (!newUrl && stream.originHost) {
-    const resp = await new Promise((resolve) => {
-      chrome.runtime.sendMessage(
-        {
-          type: 'getLatestPlaylistForOrigin',
-          originHost: stream.originHost
-        },
-        (res) => {
-          if (chrome.runtime.lastError) {
-            log(
-              'reloadStreamFromOrigin (origin) message error',
-              chrome.runtime.lastError.message
-            );
-            resolve(null);
-          } else {
-            resolve(res);
-          }
-        }
-      );
-    });
-
-    if (resp && resp.ok && resp.playlistUrl) {
-      newUrl = resp.playlistUrl;
-    }
-  }
-
-  if (stream.destroyed) {
-    return;
-  }
-
-  // If background didn’t give us anything, keep using the current URL.
-  if (newUrl) {
-    stream.url = newUrl;
-    stream.dom.urlInput.value = newUrl;
-  }
-
-  initializeStreamPlayback(stream);
-}
 
 
   function addStream(url, originPageUrl, originHost, originTitle, sourceTabId) {
@@ -1397,7 +1416,11 @@ async function reloadStreamFromOrigin(stream) {
     rebuildLayout,
     importLayoutFromText,
     getMasterPlaylistUrl,
-    filterAudioOnlyLevels
+    filterAudioOnlyLevels,
+    base64UrlDecode,
+    parsePlaylistUrlExpiry,
+    isPlaylistUrlExpired,
+    populateAudioTracks
   };
 
   if (typeof window !== 'undefined' && isTesting) {

@@ -67,6 +67,40 @@ function scorePlaylistUrl(url) {
   }
 }
 
+/**
+ * Origin hosts (the page the user is watching) for the platforms where we
+ * KNOW a master playlist should exist and can be captured. When the user
+ * tries to open the player on one of these sites but we only have a rendition
+ * URL stored (score < 2), refuse the open and tell them to refresh — this
+ * usually means the extension started after the master request had already
+ * flown by, and a quality-aware player won't be possible until reload.
+ *
+ * Match is by suffix: "twitch.tv" matches "www.twitch.tv" and "twitch.tv".
+ * Other sites are not gated — whatever we capture is used as-is.
+ */
+const KNOWN_PLATFORM_HOST_SUFFIXES = [
+  'kick.com',
+  'twitch.tv',
+  'chaturbate.com'
+];
+
+function isKnownPlatformOrigin(originHost) {
+  if (!originHost || typeof originHost !== 'string') return false;
+  const h = originHost.toLowerCase();
+  return KNOWN_PLATFORM_HOST_SUFFIXES.some(
+    (suffix) => h === suffix || h.endsWith('.' + suffix)
+  );
+}
+
+/**
+ * Returns true when we should refuse to open the player because the captured
+ * URL is only a rendition on a site where we expect to see a master playlist.
+ */
+function shouldGateOnMissingMaster(playlistUrl, originHost) {
+  if (!isKnownPlatformOrigin(originHost)) return false;
+  return scorePlaylistUrl(playlistUrl) < 2;
+}
+
 const DEFAULT_OPTIONS = {
   multiPlayer: true,
   retryIntervalSeconds: 10,
@@ -291,6 +325,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     }
 
+    // Refuse to open on known platforms when only a rendition is captured.
+    // The originHost we trust here comes from the tab the user just clicked
+    // on, not from the (potentially CDN) host of the playlist itself.
+    const gateHost = originHost || entry.originHost || '';
+    if (shouldGateOnMissingMaster(playlistUrl, gateHost)) {
+      log('Refusing openCustomPlayer: master not detected on known platform', {
+        originHost: gateHost,
+        url: playlistUrl,
+        score: scorePlaylistUrl(playlistUrl)
+      });
+      sendResponse({
+        ok: false,
+        error: 'MASTER_NOT_DETECTED',
+        platform: gateHost
+      });
+      return;
+    }
+
     let playerUrl = chrome.runtime.getURL(
       'player.html?src=' + encodeURIComponent(playlistUrl)
     );
@@ -425,6 +477,18 @@ chrome.action.onClicked.addListener((tab) => {
       }
     }
 
+    // Master-detection gate (see openCustomPlayer for rationale).
+    const gateHost = originHost || entry.originHost || '';
+    if (shouldGateOnMissingMaster(entry.url, gateHost)) {
+      log('Refusing toolbar open: master not detected on known platform', {
+        originHost: gateHost,
+        url: entry.url,
+        score: scorePlaylistUrl(entry.url)
+      });
+      chrome.tabs.sendMessage(tab.id, { type: 'hlsMasterNotDetected' }, () => {});
+      return;
+    }
+
     let playerUrl = chrome.runtime.getURL(
       'player.html?src=' + encodeURIComponent(entry.url)
     );
@@ -454,5 +518,10 @@ chrome.action.onClicked.addListener((tab) => {
 
 // Export pure helpers for unit tests (no-op in the service worker runtime).
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { scorePlaylistUrl };
+  module.exports = {
+    scorePlaylistUrl,
+    isKnownPlatformOrigin,
+    shouldGateOnMissingMaster,
+    KNOWN_PLATFORM_HOST_SUFFIXES
+  };
 }

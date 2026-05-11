@@ -82,12 +82,30 @@
 
       if (!resp || !resp.ok) {
         const err = (resp && resp.error) || 'unknown';
-        alert(
-          'Could not open custom HLS player.\n\n' +
-          'Make sure the stream is actually playing so an HLS URL (.m3u8) has been detected,\n' +
-          'then try again.\n\n' +
-          'Error: ' + err
-        );
+
+        if (err === 'MASTER_NOT_DETECTED') {
+          alert(
+            'The HLS master playlist has not been detected on this page yet.\n\n' +
+            'On Kick, Twitch, and Chaturbate the master playlist is requested\n' +
+            'once at the start of playback. If the extension was enabled or\n' +
+            'the popup was opened after the stream started, only a single\n' +
+            'rendition was captured \u2014 which would limit quality switching\n' +
+            'and may fail to play with expired auth.\n\n' +
+            'Please refresh this tab and try again once the stream is playing.'
+          );
+        } else if (err === 'NO_PLAYLIST') {
+          alert(
+            'No HLS (.m3u8) stream has been detected yet for this tab.\n\n' +
+            'Start playback on the page first, then try again.'
+          );
+        } else {
+          alert(
+            'Could not open custom HLS player.\n\n' +
+            'Make sure the stream is actually playing so an HLS URL (.m3u8) has been detected,\n' +
+            'then try again.\n\n' +
+            'Error: ' + err
+          );
+        }
       }
 
       btn.disabled = false;
@@ -113,6 +131,15 @@
         alert(
           'No HLS (.m3u8) stream has been detected yet for this tab.\n\n' +
           'Start playback on the page first, then try again.'
+        );
+      } else if (msg.type === 'hlsMasterNotDetected') {
+        alert(
+          'Only a sub-playlist (rendition) has been captured on this page,\n' +
+          'not the master playlist. On Kick, Twitch, and Chaturbate the master\n' +
+          'is requested once at the start of playback \u2014 if the extension\n' +
+          'was enabled or the toolbar icon was clicked after the stream started,\n' +
+          'quality switching may not work and the stream may fail with expired auth.\n\n' +
+          'Please refresh this tab and try again once the stream is playing.'
         );
       }
     });

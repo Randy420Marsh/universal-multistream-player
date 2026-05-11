@@ -1,8 +1,60 @@
 # Follow-up Tasks
 
-**Status: All tasks completed ✓** (2025-02-07)
+**Original follow-up list: All tasks completed ✓** (2025-02-07)
+**Multi-platform follow-up: All tasks completed ✓**
 
 ---
+
+## Multi-Platform Follow-up (Kick / Twitch / Chaturbate)
+
+All items below have been delivered in the v1.5.0 series of commits.
+
+### Capture-layer improvements (`background.js`)
+- [x] **Score-ranked URL storage** — master playlists never evicted by renditions
+- [x] **Master-detection gate** — on Kick, Twitch, Chaturbate, refuse to open the
+      player when only a rendition was captured; tell the user to refresh
+- [x] **Service worker is `require()`-able from Jest** (Chrome API calls guarded)
+- [x] **Pure helpers exported for unit tests** (`scorePlaylistUrl`,
+      `isKnownPlatformOrigin`, `shouldGateOnMissingMaster`)
+
+### Playback-layer improvements (`player.js`)
+- [x] **Platform-aware `getMasterPlaylistUrl()`** handles Kick / Twitch /
+      Chaturbate explicitly (opaque-token cases return null, no false rewrites)
+- [x] **Twitch `audio_only` filtered** from the quality selector
+- [x] **Auto-layout recomputes on window resize** (rAF-debounced)
+- [x] **Token-expiry pre-flight** — if a Kick JWT or Twitch JSON token has
+      already expired (or is within a 5s grace window), the player asks the
+      background for a fresher URL from the source tab BEFORE attempting
+      playback. Avoids guaranteed-403 loads.
+- [x] **Resume-from-master generalisation** — retry, manual Reload, and the
+      pre-flight expiry refresh all funnel through one helper
+      (`fetchLatestPlaylistUrlFromBackground`) that prefers the per-tab
+      lookup, falling back to per-origin. They all end up loading the
+      freshest master URL captured from the original source tab.
+
+### UX (`content.js`)
+- [x] **Friendly error message** for the new `MASTER_NOT_DETECTED` /
+      `hlsMasterNotDetected` cases explaining how to recover (refresh the tab)
+
+### Testing & tooling
+- [x] 4 new test files, **76 tests total**, all passing:
+      `scorePlaylistUrl`, `getMasterPlaylistUrl`, `filterAudioOnlyLevels`,
+      `parsePlaylistUrlExpiry`/`isPlaylistUrlExpired`, `masterDetectionGate`,
+      `populateAudioTracks` (with a minimal Hls stub)
+- [x] ESLint v9 flat config remains clean
+- [x] `manifest.json` bumped to 1.5.0
+
+### Known limitations (not blocking)
+- **Twitch rendition-only capture** — if the extension misses the initial
+  `usher.ttvnw.net` request, only a rendition is captured. The gate will
+  catch this and ask the user to refresh.
+- **Token-expiry detection is best-effort** — only fires for sites whose
+  token format we recognise (Kick JWT, Twitch JSON). Other sites pass
+  through unchanged.
+
+---
+
+## Original follow-up tasks (completed earlier)
 
 ## Fix a typo
 - **Issue:** The player page title and header label say "Universal HLS Multi-Player," missing "Stream" compared to the extension name used elsewhere.
