@@ -231,6 +231,44 @@
     return null;
   }
 
+  /**
+   * Filters out audio-only renditions from a list of HLS quality levels.
+   *
+   * Some sites (notably Twitch) include an `audio_only` variant in the master
+   * playlist with no video track. Including it in the quality selector is
+   * confusing — the user can switch to it and lose all video. We hide it from
+   * the UI; the underlying HLS.js audioTracks list still drives audio language
+   * selection separately.
+   *
+   * A level is treated as audio-only when it has no resolution AND no video
+   * codec, OR when its name explicitly says "audio_only".
+   *
+   * Returns an array of { level, index } pairs preserving the original index
+   * (so HLS.js currentLevel assignment still works).
+   */
+  function filterAudioOnlyLevels(levels) {
+    if (!Array.isArray(levels)) return [];
+    return levels
+      .map((level, index) => ({ level, index }))
+      .filter(({ level }) => {
+        if (!level) return false;
+        const name = String(level.name || '').toLowerCase();
+        if (name.includes('audio_only') || name === 'audio only') return false;
+        const hasResolution =
+          (typeof level.height === 'number' && level.height > 0) ||
+          (typeof level.width === 'number' && level.width > 0);
+        if (hasResolution) return true;
+        const codecs = String(level.videoCodec || level.codecs || '').toLowerCase();
+        // If we know there is a video codec, keep it even without a height value.
+        if (codecs && !/^(mp4a|opus|vorbis|ec-3|ac-3)/.test(codecs)) {
+          // codecs may contain comma-separated values like "avc1.64001f,mp4a.40.2"
+          if (/avc|hev|hvc|vp0?9|av01/.test(codecs)) return true;
+        }
+        // Nothing identifies this as a video rendition → treat as audio-only.
+        return false;
+      });
+  }
+
   function populateAudioTracks(stream, hls) {
     const audioSelect = stream.dom.audioSelect;
     if (!audioSelect) return;
@@ -772,12 +810,14 @@
         autoOpt.textContent = 'Auto';
         qualitySelect.appendChild(autoOpt);
 
-        levels.forEach((level, index) => {
+        const visibleLevels = filterAudioOnlyLevels(levels);
+        visibleLevels.forEach(({ level, index }) => {
           const opt = document.createElement('option');
           opt.value = String(index);
           const res = level.height ? `${level.height}p` : '';
           const br = level.bitrate ? `${(level.bitrate / 1000).toFixed(0)} kbps` : '';
-          opt.textContent = [res, br].filter(Boolean).join(' ');
+          const label = [res, br].filter(Boolean).join(' ') || `Level ${index + 1}`;
+          opt.textContent = label;
           qualitySelect.appendChild(opt);
         });
 
@@ -1324,6 +1364,17 @@ async function reloadStreamFromOrigin(stream) {
     startInactivityMonitor();
     startLayoutTracking();
 
+    // Recompute auto-layout columns when the viewport changes size.
+    // Debounce so we don't thrash on continuous resize events.
+    let resizeRaf = null;
+    window.addEventListener('resize', () => {
+      if (resizeRaf != null) return; // eslint-disable-line eqeqeq
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null;
+        applyGridLayout();
+      });
+    });
+
     window.addEventListener('beforeunload', () => {
       if (layoutObserver) {
         layoutObserver.disconnect();
@@ -1344,7 +1395,9 @@ async function reloadStreamFromOrigin(stream) {
   const testApi = {
     parseLayoutJSON,
     rebuildLayout,
-    importLayoutFromText
+    importLayoutFromText,
+    getMasterPlaylistUrl,
+    filterAudioOnlyLevels
   };
 
   if (typeof window !== 'undefined' && isTesting) {

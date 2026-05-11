@@ -106,6 +106,12 @@ function getOptions() {
   });
 }
 
+// Guard all Chrome API registrations so this file can be `require()`d from
+// Node-based unit tests (where `chrome` is undefined) without side effects.
+const hasChrome =
+  typeof chrome !== 'undefined' && chrome && chrome.runtime;
+
+if (hasChrome && chrome.webRequest) {
 // Capture HLS (.m3u8) playlist URLs on any site
 chrome.webRequest.onCompleted.addListener(
   (details) => {
@@ -187,7 +193,9 @@ chrome.webRequest.onCompleted.addListener(
     types: ['xmlhttprequest', 'media', 'other']
   }
 );
+}
 
+if (hasChrome && chrome.tabs && chrome.tabs.onRemoved) {
 // Clean up when tabs close
 chrome.tabs.onRemoved.addListener((tabId) => {
   playlistsByTab.delete(tabId);
@@ -203,7 +211,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     playerTabId = null;
   }
 });
+}
 
+if (hasChrome && chrome.runtime.onMessage) {
 // Messaging
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') {
@@ -390,7 +400,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 });
+}
 
+if (hasChrome && chrome.action && chrome.action.onClicked) {
 // Toolbar icon: open player for the active tab
 chrome.action.onClicked.addListener((tab) => {
   try {
@@ -438,3 +450,9 @@ chrome.action.onClicked.addListener((tab) => {
     console.warn(LOG_PREFIX, 'action.onClicked error', err);
   }
 });
+}
+
+// Export pure helpers for unit tests (no-op in the service worker runtime).
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { scorePlaylistUrl };
+}
