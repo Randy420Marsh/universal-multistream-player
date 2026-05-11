@@ -17,7 +17,7 @@ const DEFAULT_OPTIONS = {
 function log(...args) {
   try {
     console.log(LOG_PREFIX, ...args);
-  } catch (_) {
+  } catch {
     // ignore
   }
 }
@@ -50,7 +50,7 @@ function getOptions() {
 chrome.webRequest.onCompleted.addListener(
   (details) => {
     try {
-      if (details.tabId == null || details.tabId < 0) return;
+      if (details.tabId == null || details.tabId < 0) return; // eslint-disable-line eqeqeq
       if (!details.url) return;
 
       // Only HLS manifests
@@ -77,7 +77,7 @@ chrome.webRequest.onCompleted.addListener(
           const u = new URL(details.initiator);
           originHost = u.host;
           originUrl = details.initiator;
-        } catch (_) {
+        } catch {
           // ignore
         }
       }
@@ -118,14 +118,12 @@ chrome.webRequest.onCompleted.addListener(
 
 // Clean up when tabs close
 chrome.tabs.onRemoved.addListener((tabId) => {
-  const entry = playlistsByTab.get(tabId);
   playlistsByTab.delete(tabId);
 
-  if (entry && entry.originHost) {
-    const latest = latestByOriginHost.get(entry.originHost);
-    if (latest && latest.tabId === tabId) {
-      latestByOriginHost.delete(entry.originHost);
-      log('Cleared latest playlist for host after tab close', entry.originHost);
+  for (const [host, latest] of latestByOriginHost.entries()) {
+    if (latest.tabId === tabId) {
+      latestByOriginHost.delete(host);
+      log('Cleared latest playlist for host after tab close', host);
     }
   }
 
@@ -143,7 +141,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // Player asking for latest playlist for a specific tab (preferred path)
   if (msg.type === 'getLatestPlaylistForTab') {
     const tabId = msg.tabId;
-    if (tabId == null || tabId < 0) {
+    if (tabId == null || tabId < 0) { // eslint-disable-line eqeqeq
       sendResponse({ ok: false, error: 'NO_TAB' });
       return;
     }
@@ -187,7 +185,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // Content scripts requesting the custom player
   if (msg.type === 'openCustomPlayer') {
     const tabId = sender.tab && sender.tab.id;
-    if (tabId == null || tabId < 0) {
+    if (tabId == null || tabId < 0) { // eslint-disable-line eqeqeq
       sendResponse({ ok: false, error: 'NO_TAB' });
       return;
     }
@@ -201,12 +199,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const playlistUrl = entry.url;
     const originPageUrl = sender.tab && sender.tab.url ? sender.tab.url : '';
     let originHost = '';
-    let originTitle = sender.tab && sender.tab.title ? sender.tab.title : '';
+    const originTitle = sender.tab && sender.tab.title ? sender.tab.title : '';
 
     if (originPageUrl) {
       try {
         originHost = new URL(originPageUrl).host;
-      } catch (_) {
+      } catch {
         originHost = '';
       }
     }
@@ -223,7 +221,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (originTitle) {
       playerUrl += '&originTitle=' + encodeURIComponent(originTitle);
     }
-    if (tabId != null && tabId >= 0) {
+    if (tabId != null && tabId >= 0) { // eslint-disable-line eqeqeq
       playerUrl += '&sourceTabId=' + encodeURIComponent(String(tabId));
     }
 
@@ -249,7 +247,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       // Multi-stream mode: reuse a single player tab if possible
-      if (playerTabId == null) {
+      if (playerTabId == null) { // eslint-disable-line eqeqeq
         chrome.tabs.create({ url: playerUrl }, (tab) => {
           if (chrome.runtime.lastError || !tab) {
             log('tabs.create error (multi mode)', chrome.runtime.lastError?.message);
@@ -280,7 +278,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           originTitle,
           sourceTabId: tabId
         },
-        (resp) => {
+        () => {
           if (chrome.runtime.lastError) {
             // Probably the player tab was closed or not ready; open a new one
             log(
@@ -324,7 +322,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // Toolbar icon: open player for the active tab
 chrome.action.onClicked.addListener((tab) => {
   try {
-    if (!tab || tab.id == null) return;
+    if (!tab || tab.id == null) return; // eslint-disable-line eqeqeq
     const entry = playlistsByTab.get(tab.id);
     if (!entry || !entry.url) {
       chrome.tabs.sendMessage(tab.id, { type: 'hlsNoPlaylist' }, () => {});
@@ -333,12 +331,12 @@ chrome.action.onClicked.addListener((tab) => {
 
     const originPageUrl = tab.url || '';
     let originHost = '';
-    let originTitle = tab.title || '';
+    const originTitle = tab.title || '';
 
     if (originPageUrl) {
       try {
         originHost = new URL(originPageUrl).host;
-      } catch (_) {
+      } catch {
         originHost = '';
       }
     }
@@ -355,7 +353,7 @@ chrome.action.onClicked.addListener((tab) => {
     if (originTitle) {
       playerUrl += '&originTitle=' + encodeURIComponent(originTitle);
     }
-    if (tab.id != null && tab.id >= 0) {
+    if (tab.id != null && tab.id >= 0) { // eslint-disable-line eqeqeq
       playerUrl += '&sourceTabId=' + encodeURIComponent(String(tab.id));
     }
 

@@ -4,7 +4,9 @@
   "description": "Development tooling for the Universal HLS Multi-Stream Player extension.",
   "main": "background.js",
   "scripts": {
-    "test": "jest"
+    "test": "jest",
+    "lint": "eslint --config eslint.config.mjs --ext .js .",
+    "lint:fix": "eslint --config eslint.config.mjs --ext .js . --fix"
   },
   "keywords": [],
   "author": "",

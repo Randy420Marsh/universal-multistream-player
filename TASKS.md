@@ -1,5 +1,9 @@
 # Follow-up Tasks
 
+**Status: All tasks completed ✓** (2025-02-07)
+
+---
+
 ## Fix a typo
 - **Issue:** The player page title and header label say "Universal HLS Multi-Player," missing "Stream" compared to the extension name used elsewhere.
 - **Proposed task:** Update the title and header text in `player.html` to "Universal HLS Multi-Stream Player" for consistent branding.

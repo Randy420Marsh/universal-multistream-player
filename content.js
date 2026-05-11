@@ -9,7 +9,7 @@
   function log(...args) {
     try {
       console.log(LOG_PREFIX, ...args);
-    } catch (_) {
+    } catch {
       // ignore
     }
   }

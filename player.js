@@ -278,8 +278,33 @@
       });
     }
 
+    if ((!resp || !resp.ok) && stream.originHost) {
+      resp = await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            type: 'getLatestPlaylistForOrigin',
+            originHost: stream.originHost
+          },
+          (res) => {
+            if (chrome.runtime.lastError) {
+              log(
+                'retryCheckForStream (origin) message error',
+                chrome.runtime.lastError.message
+              );
+              resolve(null);
+            } else {
+              resolve(res);
+            }
+          }
+        );
+      });
+    }
 
     if (!resp || !resp.ok || !resp.playlistUrl) {
+      return false;
+    }
+
+    if (stream.destroyed) {
       return false;
     }
 
@@ -449,7 +474,7 @@
       try {
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', stream.url);
-      } catch (_) {
+      } catch {
         // ignore
       }
       el.classList.add('dragging');
@@ -479,7 +504,7 @@
       let sourceUrl = '';
       try {
         sourceUrl = e.dataTransfer.getData('text/plain');
-      } catch (_) {
+      } catch {
         return;
       }
       const targetUrl = stream.url;
@@ -544,7 +569,7 @@
     if (stream.hls) {
       try {
         stream.hls.destroy();
-      } catch (_) {
+      } catch {
         // ignore
       }
       stream.hls = null;
@@ -555,7 +580,7 @@
       video.pause();
       video.removeAttribute('src');
       video.load();
-    } catch (_) {
+    } catch {
       // ignore
     }
 
@@ -719,6 +744,36 @@ async function reloadStreamFromOrigin(stream) {
     }
   }
 
+  if (!newUrl && stream.originHost) {
+    const resp = await new Promise((resolve) => {
+      chrome.runtime.sendMessage(
+        {
+          type: 'getLatestPlaylistForOrigin',
+          originHost: stream.originHost
+        },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            log(
+              'reloadStreamFromOrigin (origin) message error',
+              chrome.runtime.lastError.message
+            );
+            resolve(null);
+          } else {
+            resolve(res);
+          }
+        }
+      );
+    });
+
+    if (resp && resp.ok && resp.playlistUrl) {
+      newUrl = resp.playlistUrl;
+    }
+  }
+
+  if (stream.destroyed) {
+    return;
+  }
+
   // If background didn’t give us anything, keep using the current URL.
   if (newUrl) {
     stream.url = newUrl;
@@ -743,7 +798,7 @@ async function reloadStreamFromOrigin(stream) {
     if (!host && originPageUrl) {
       try {
         host = new URL(originPageUrl).host;
-      } catch (_) {
+      } catch {
         host = null;
       }
     }
@@ -766,6 +821,7 @@ async function reloadStreamFromOrigin(stream) {
       retryAttempts: 0,
       retryTimeoutId: null,
       footerHideTimer: null,
+      destroyed: false,
       destroy: null
     };
 
@@ -795,6 +851,7 @@ async function reloadStreamFromOrigin(stream) {
     });
 
     stream.destroy = function () {
+      stream.destroyed = true;
       const idx = streams.indexOf(stream);
       if (idx !== -1) {
         streams.splice(idx, 1);
@@ -807,7 +864,7 @@ async function reloadStreamFromOrigin(stream) {
         if (stream.hls) {
           stream.hls.destroy();
         }
-      } catch (_) {
+      } catch {
         // ignore
       }
       stream.hls = null;
@@ -818,7 +875,7 @@ async function reloadStreamFromOrigin(stream) {
           dom.video.removeAttribute('src');
           dom.video.load();
         }
-      } catch (_) {
+      } catch {
         // ignore
       }
 
@@ -853,7 +910,7 @@ async function reloadStreamFromOrigin(stream) {
       const sourceTabIdRaw = params.get('sourceTabId');
 
       let sourceTabId = null;
-      if (sourceTabIdRaw != null) {
+      if (sourceTabIdRaw != null) { // eslint-disable-line eqeqeq
         const n = Number(sourceTabIdRaw);
         if (!Number.isNaN(n)) {
           sourceTabId = n;
@@ -1099,7 +1156,7 @@ async function reloadStreamFromOrigin(stream) {
       streams.forEach((s) => {
         try {
           if (s.hls) s.hls.destroy();
-        } catch (_) {
+        } catch {
           // ignore
         }
       });
