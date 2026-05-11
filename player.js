@@ -19,7 +19,8 @@
     retryMaxAttempts: 3,
     scrollTitlesOnHover: false,
     footerHideDelayMs: 5000,
-    maxGridColumns: 3
+    maxGridColumns: 3,
+    layoutMode: 'manual'
   };
 
   const isTesting =
@@ -89,7 +90,8 @@
           retryIntervalSeconds: 10,
           retryMaxAttempts: 3,
           scrollTitlesOnHover: false,
-          maxGridColumns: 3
+          maxGridColumns: 3,
+          layoutMode: 'manual'
         },
         (items) => {
           const interval = Number(items.retryIntervalSeconds);
@@ -106,6 +108,8 @@
           if (!Number.isNaN(cols)) {
             config.maxGridColumns = Math.min(8, Math.max(1, cols));
           }
+
+          config.layoutMode = items.layoutMode === 'auto' ? 'auto' : 'manual';
 
           applyGridLayout();
           resolve();
@@ -124,13 +128,110 @@
       return;
     }
 
-    const cols = Math.min(
-      Math.max(2, Number.isFinite(config.maxGridColumns) ? config.maxGridColumns : 3),
-      activeCount
-    );
+    let cols;
+
+    if (config.layoutMode === 'auto') {
+      // Smart auto-tiling based on viewport and stream count
+      const containerWidth = gridEl.clientWidth || window.innerWidth;
+      const containerHeight = gridEl.clientHeight || window.innerHeight;
+      const isPortrait = containerHeight > containerWidth * 1.2;
+
+      if (isPortrait) {
+        // Portrait: prefer more rows, fewer columns
+        cols = Math.min(2, Math.ceil(Math.sqrt(activeCount)));
+      } else {
+        // Landscape: balanced grid
+        cols = Math.ceil(Math.sqrt(activeCount));
+        // Cap columns reasonably
+        if (activeCount <= 4) cols = Math.min(cols, 2);
+        if (activeCount <= 9) cols = Math.min(cols, 3);
+      }
+    } else {
+      // Manual mode
+      cols = Math.min(
+        Math.max(2, Number.isFinite(config.maxGridColumns) ? config.maxGridColumns : 3),
+        activeCount
+      );
+    }
 
     gridEl.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
     gridEl.style.gridAutoRows = 'minmax(180px, auto)';
+  }
+
+  /**
+   * Tries to convert a specific rendition URL into the master playlist URL.
+   * Works for Chaturbate-style URLs where audio is defined in the master.
+   */
+  function getMasterPlaylistUrl(url) {
+    try {
+      const u = new URL(url);
+      const pathname = u.pathname;
+
+      // Chaturbate pattern: chunklist_*_video_* → llhls.m3u8
+      if (pathname.includes('/chunklist_') && pathname.includes('_video_')) {
+        const newPath = pathname.replace(/\/chunklist_[^/]+/, '/llhls.m3u8');
+        if (newPath !== pathname) {
+          u.pathname = newPath;
+          return u.toString();
+        }
+      }
+
+      // Generic fallback
+      if (pathname.includes('chunklist') && !pathname.endsWith('/llhls.m3u8')) {
+        const parts = pathname.split('/');
+        const last = parts[parts.length - 1];
+        if (last.includes('chunklist')) {
+          parts[parts.length - 1] = 'llhls.m3u8';
+          u.pathname = parts.join('/');
+          return u.toString();
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function populateAudioTracks(stream, hls) {
+    const audioSelect = stream.dom.audioSelect;
+    if (!audioSelect) return;
+
+    const tracks = hls.audioTracks || [];
+
+    if (tracks.length <= 1) {
+      audioSelect.style.display = 'none';
+      return;
+    }
+
+    audioSelect.innerHTML = '';
+    audioSelect.style.display = '';
+
+    const defaultOpt = document.createElement('option');
+    defaultOpt.value = '-1';
+    defaultOpt.textContent = 'Default Audio';
+    audioSelect.appendChild(defaultOpt);
+
+    tracks.forEach((track, index) => {
+      const opt = document.createElement('option');
+      opt.value = String(index);
+      opt.textContent = track.name || track.lang || `Audio ${index + 1}`;
+      audioSelect.appendChild(opt);
+    });
+
+    audioSelect.disabled = false;
+    audioSelect.value = String(hls.audioTrack ?? -1);
+
+    audioSelect.onchange = () => {
+      const idx = parseInt(audioSelect.value, 10);
+      if (!isNaN(idx)) {
+        hls.audioTrack = idx;
+      }
+    };
+
+    // Listen for audio track changes from HLS
+    hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+      populateAudioTracks(stream, hls);
+    });
   }
 
   function startInactivityMonitor() {
@@ -396,6 +497,11 @@
     qualitySelect.disabled = true;
     qualitySelect.innerHTML = '<option>Loading...</option>';
 
+    const audioSelect = document.createElement('select');
+    audioSelect.className = 'stream-audio';
+    audioSelect.style.display = 'none';
+    audioSelect.disabled = true;
+
     const reloadBtn = document.createElement('button');
     reloadBtn.className = 'stream-button';
     reloadBtn.textContent = 'Reload';
@@ -409,6 +515,7 @@
     removeBtn.textContent = '✕';
 
     footerRight.appendChild(qualitySelect);
+    footerRight.appendChild(audioSelect);
     footerRight.appendChild(reloadBtn);
     footerRight.appendChild(openSourceBtn);
     footerRight.appendChild(removeBtn);
@@ -426,6 +533,7 @@
       video,
       urlInput,
       qualitySelect,
+      audioSelect,
       reloadBtn,
       openSourceBtn,
       removeBtn,
@@ -586,11 +694,20 @@
 
     stream.usesNativeHls = false;
 
+    // Try to use master playlist for better audio/quality support (Chaturbate, etc.)
+    const effectiveUrl = getMasterPlaylistUrl(stream.url) || stream.url;
+    if (effectiveUrl !== stream.url) {
+      log('Using master playlist instead of rendition:', effectiveUrl);
+    }
+
     // Hls.js path
     if (typeof Hls !== 'undefined' && Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
-        lowLatencyMode: true
+        lowLatencyMode: true,
+        // Better handling for streams with separate audio (Chaturbate, etc.)
+        enableWebVTT: false,
+        maxBufferLength: 30
       });
       stream.hls = hls;
 
@@ -599,9 +716,10 @@
         if (stream.ended) clearEnded(stream);
       };
 
-      hls.loadSource(stream.url);
+      hls.loadSource(effectiveUrl);
       hls.attachMedia(video);
 
+      // Handle quality levels
       hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
         log('MANIFEST_PARSED for stream', stream.url, data);
 
@@ -626,6 +744,9 @@
 
         qualitySelect.disabled = false;
         qualitySelect.value = '-1';
+
+        // Populate audio tracks if available (important for Chaturbate-style streams)
+        populateAudioTracks(stream, hls);
 
         video
           .play()
@@ -815,6 +936,7 @@ async function reloadStreamFromOrigin(stream) {
           : null,
       dom,
       hls: null,
+      audioSelect: dom.audioSelect, // reference for audio track UI
       usesNativeHls: false,
       lastDataTime: Date.now(),
       ended: false,

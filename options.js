@@ -6,7 +6,8 @@
     retryIntervalSeconds: 10,
     retryMaxAttempts: 3,
     scrollTitlesOnHover: false,
-    maxGridColumns: 3
+    maxGridColumns: 3,
+    layoutMode: 'manual'
   };
 
   function $(id) {
@@ -29,6 +30,9 @@
 
       $('scrollTitles').checked = !!items.scrollTitlesOnHover;
 
+      const layoutMode = items.layoutMode || DEFAULTS.layoutMode;
+      $('layoutMode').value = layoutMode;
+
       const maxCols = Number(items.maxGridColumns);
       $('maxGridColumns').value = !Number.isNaN(maxCols)
         ? Math.min(8, Math.max(1, maxCols))
@@ -49,6 +53,8 @@
 
     const scrollTitlesOnHover = $('scrollTitles').checked;
 
+    const layoutMode = $('layoutMode').value;
+
     let maxGridColumns = Number($('maxGridColumns').value);
     if (Number.isNaN(maxGridColumns)) maxGridColumns = DEFAULTS.maxGridColumns;
     maxGridColumns = Math.min(8, Math.max(1, maxGridColumns));
@@ -59,7 +65,8 @@
         retryIntervalSeconds,
         retryMaxAttempts,
         scrollTitlesOnHover,
-        maxGridColumns
+        maxGridColumns,
+        layoutMode
       },
       () => {
         const status = $('status');

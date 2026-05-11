@@ -6,7 +6,8 @@
   "scripts": {
     "test": "jest",
     "lint": "eslint --config eslint.config.mjs --ext .js .",
-    "lint:fix": "eslint --config eslint.config.mjs --ext .js . --fix"
+    "lint:fix": "eslint --config eslint.config.mjs --ext .js . --fix",
+    "build": "npm test && node scripts/build.js"
   },
   "keywords": [],
   "author": "",
