@@ -71,14 +71,20 @@
     }
 
     #grid {
-      flex: 1;
+      flex: 1 1 0;
+      min-height: 0;
+      min-width: 0;
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-      grid-auto-rows: minmax(180px, auto);
-      gap: 8px;
-      padding: 8px;
+      /* JS overrides these with computed values — the defaults below just
+         keep an empty grid from collapsing before init. */
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+      gap: 4px;
+      padding: 4px;
       box-sizing: border-box;
       background: #020617;
+      /* Never scroll — cells must always shrink to fit (see player.js). */
+      overflow: hidden;
     }
 
     .stream {
@@ -89,6 +95,15 @@
       border-radius: 8px;
       overflow: hidden;
       box-shadow: 0 4px 10px rgba(0, 0, 0, 0.5);
+      /* Critical: allow the flex item to shrink below its natural content
+         size, otherwise the <video>'s intrinsic dimensions push the cell
+         beyond `minmax(0, 1fr)` and the grid overflows. */
+      min-width: 0;
+      min-height: 0;
+      /* Promote to its own compositor layer so video painting is GPU-driven
+         and resizing doesn't re-rasterise the whole grid. */
+      transform: translateZ(0);
+      contain: layout paint size;
     }
     .stream.dragging {
       opacity: 0.6;
@@ -128,9 +143,19 @@
     .stream video {
       width: 100%;
       height: 100%;
-      flex: 1;
+      flex: 1 1 0;
+      min-width: 0;
+      min-height: 0;
       background: #000;
+      /* Preserve the source aspect ratio inside whatever cell size we end up
+         with — letterbox bars appear automatically when the cell aspect
+         doesn't match the stream. */
       object-fit: contain;
+      /* Hardware-accelerated scaling: hint the compositor to use the GPU for
+         the video layer so resizes / layout reflows don't hit the CPU. */
+      transform: translateZ(0);
+      will-change: transform;
+      backface-visibility: hidden;
     }
 
     .stream-footer {
@@ -237,6 +262,26 @@
       opacity: 1;
     }
 
+    .stream-status-line {
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      bottom: 36px;
+      padding: 4px 8px;
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid #334155;
+      border-radius: 4px;
+      font-size: 11px;
+      color: #e5e7eb;
+      pointer-events: none;
+      z-index: 5;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.8);
+    }
+    .stream-status-line.error {
+      border-color: #f87171;
+      color: #fecaca;
+    }
+
     #footer {
       padding: 4px 12px 8px;
       background: #020617;
@@ -244,6 +289,54 @@
       font-size: 10px;
       opacity: 0.7;
       box-sizing: border-box;
+    }
+
+    .share-modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.85);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    .share-modal[hidden] { display: none; }
+    .share-modal-card {
+      max-width: 560px;
+      width: 100%;
+      max-height: 90vh;
+      overflow: auto;
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 20px 22px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .share-modal-card h2 {
+      margin: 0 0 10px 0;
+      font-size: 16px;
+    }
+    .share-list { margin: 10px 0 4px 0; padding-left: 20px; }
+    .share-list li { margin-bottom: 10px; }
+    .share-howto {
+      margin-top: 4px;
+      padding: 6px 10px;
+      background: #020617;
+      border-left: 3px solid #38bdf8;
+      border-radius: 4px;
+      font-size: 12px;
+      color: #cbd5e1;
+    }
+    .share-note { margin: 0 0 8px 0; }
+    .share-note-faint { opacity: 0.75; font-size: 12px; }
+    .share-modal-actions {
+      margin-top: 12px;
+      display: flex;
+      justify-content: flex-end;
     }
   </style>
 </head>
@@ -253,6 +346,7 @@
       <div id="header-title">Universal HLS Multi-Stream Player</div>
       <div id="header-right">
         <div id="header-buttons">
+          <button id="btnShare" class="header-button" style="display:none">Share to LAN</button>
           <button id="btnExport" class="header-button">Export layout</button>
           <button id="btnImport" class="header-button">Import layout</button>
         </div>
@@ -262,6 +356,43 @@
         </div>
       </div>
     </header>
+
+    <div id="share-modal" class="share-modal" hidden>
+      <div class="share-modal-card">
+        <h2>Share this player on your local network</h2>
+        <p class="share-note">
+          Chrome extensions can’t open a server on your LAN directly. The two
+          reliable, built-in ways to view this player on another device are:
+        </p>
+        <ol class="share-list">
+          <li>
+            <strong>Cast this tab</strong> to a Chromecast / Google TV / smart TV.
+            <div class="share-howto">
+              Right-click anywhere on this page → <em>Cast…</em>,<br>
+              or open Chrome’s menu (⋮) → <em>Save and share</em> → <em>Cast…</em>,<br>
+              then pick the device. The whole tab streams to it over your LAN.
+            </div>
+          </li>
+          <li>
+            <strong>Mirror your screen</strong> to another computer / phone / TV.
+            <div class="share-howto">
+              macOS: AirPlay from Control Center.<br>
+              Windows: <em>Project to this PC</em> / Miracast.<br>
+              Linux: KDE Connect, GNOME Network Displays, or a Miracast
+              receiver app.<br>
+              Open this player tab on the host, then mirror the screen.
+            </div>
+          </li>
+        </ol>
+        <p class="share-note share-note-faint">
+          Tip: hardware video decode keeps working when casting / mirroring, so
+          even a 3×3 grid of HLS streams stays smooth on a modest receiver.
+        </p>
+        <div class="share-modal-actions">
+          <button id="btnShareClose" class="header-button">Close</button>
+        </div>
+      </div>
+    </div>
     <main id="grid"></main>
     <footer id="footer">
       Streams are muted by default so autoplay works reliably. You can unmute individual

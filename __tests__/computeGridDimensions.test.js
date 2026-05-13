@@ -116,11 +116,15 @@ describe('layout dimension helpers', () => {
   // computeGridDimensions ---------------------------------------------
 
   describe('computeGridDimensions', () => {
+    // 16:9 landscape — cells are most-square when cols:rows matches sqrt(N).
     const landscape = { width: 1920, height: 1080 };
+    // Tall portrait — picks fewer columns so cells stay closer to 16:9.
     const portrait = { width: 1080, height: 1920 };
+    // Ultra-wide strip — favours more columns.
+    const ultrawide = { width: 3840, height: 1080 };
 
     describe('edge cases', () => {
-      test('zero streams \u2192 1x1 placeholder, rows grow naturally', () => {
+      test('zero streams \u2192 1x1 placeholder', () => {
         const { computeGridDimensions } = loadModule();
         expect(
           computeGridDimensions({
@@ -129,10 +133,10 @@ describe('layout dimension helpers', () => {
             maxRows: 'auto',
             viewport: landscape
           })
-        ).toEqual({ cols: 1, rows: 1, fillRows: false });
+        ).toEqual({ cols: 1, rows: 1 });
       });
 
-      test('one stream \u2192 1x1 filling the available height', () => {
+      test('one stream \u2192 1x1', () => {
         const { computeGridDimensions } = loadModule();
         expect(
           computeGridDimensions({
@@ -141,7 +145,7 @@ describe('layout dimension helpers', () => {
             maxRows: 'auto',
             viewport: landscape
           })
-        ).toEqual({ cols: 1, rows: 1, fillRows: true });
+        ).toEqual({ cols: 1, rows: 1 });
       });
 
       test('one stream ignores pin settings (always 1x1)', () => {
@@ -153,12 +157,12 @@ describe('layout dimension helpers', () => {
             maxRows: 'auto',
             viewport: landscape
           })
-        ).toEqual({ cols: 1, rows: 1, fillRows: true });
+        ).toEqual({ cols: 1, rows: 1 });
       });
     });
 
-    describe('both auto \u2014 smart tiling', () => {
-      test('landscape, 4 streams \u2192 2 cols x 2 rows', () => {
+    describe('both auto \u2014 aspect-aware tiling', () => {
+      test('landscape 16:9, 4 streams \u2192 2x2 (perfect 16:9 cells)', () => {
         const { computeGridDimensions } = loadModule();
         expect(
           computeGridDimensions({
@@ -167,10 +171,10 @@ describe('layout dimension helpers', () => {
             maxRows: 'auto',
             viewport: landscape
           })
-        ).toEqual({ cols: 2, rows: 2, fillRows: false });
+        ).toEqual({ cols: 2, rows: 2 });
       });
 
-      test('landscape, 9 streams \u2192 3 cols x 3 rows', () => {
+      test('landscape 16:9, 9 streams \u2192 3x3 (perfect 16:9 cells)', () => {
         const { computeGridDimensions } = loadModule();
         expect(
           computeGridDimensions({
@@ -179,32 +183,67 @@ describe('layout dimension helpers', () => {
             maxRows: 'auto',
             viewport: landscape
           })
-        ).toEqual({ cols: 3, rows: 3, fillRows: false });
+        ).toEqual({ cols: 3, rows: 3 });
       });
 
-      test('portrait, 4 streams \u2192 narrower (2 cols x 2 rows)', () => {
+      test('portrait, 4 streams \u2192 fewer columns (best 16:9 fit)', () => {
         const { computeGridDimensions } = loadModule();
-        expect(
-          computeGridDimensions({
-            activeCount: 4,
-            maxColumns: 'auto',
-            maxRows: 'auto',
-            viewport: portrait
-          })
-        ).toEqual({ cols: 2, rows: 2, fillRows: false });
+        // In a 1080x1920 viewport, 1 col x 4 rows gives 1080x480 cells (÷ 2.25)
+        // versus 2 cols x 2 rows = 540x960 cells. 1x4 is closer to 16:9.
+        const result = computeGridDimensions({
+          activeCount: 4,
+          maxColumns: 'auto',
+          maxRows: 'auto',
+          viewport: portrait
+        });
+        expect(result.cols).toBe(1);
+        expect(result.rows).toBe(4);
       });
 
-      test('portrait, 6 streams \u2192 still capped at 2 cols', () => {
+      test('ultra-wide 32:9, 6 streams \u2192 4x2 (cells closest to 16:9 win)', () => {
         const { computeGridDimensions } = loadModule();
-        // sqrt(6) \u2248 2.45 \u2192 ceil = 3, but portrait caps cols at 2 \u2192 cols=2, rows=3
+        // 3840x1080 viewport, 6 streams. Candidates considered:
+        //   3x2 = 1280x540 → cell aspect 2.37  (off 16:9 by ~33%)
+        //   4x2 =  960x540 → cell aspect 1.78  (exactly 16:9) → wins,
+        //          even with 2 empty cells (small packing penalty).
+        const result = computeGridDimensions({
+          activeCount: 6,
+          maxColumns: 'auto',
+          maxRows: 'auto',
+          viewport: ultrawide
+        });
+        expect(result.cols).toBe(4);
+        expect(result.rows).toBe(2);
+        expect(result.cols * result.rows).toBeGreaterThanOrEqual(6);
+      });
+
+      test('ultra-wide, 3 streams \u2192 3x1 strip', () => {
+        const { computeGridDimensions } = loadModule();
+        // 3840x1080 ÷ 3 cols x 1 row = 1280x1080 (÷1.19) vs 2x2=1920x540 (÷3.56).
+        // 3x1 is closer to 16:9.
         expect(
           computeGridDimensions({
-            activeCount: 6,
+            activeCount: 3,
             maxColumns: 'auto',
             maxRows: 'auto',
-            viewport: portrait
+            viewport: ultrawide
           })
-        ).toEqual({ cols: 2, rows: 3, fillRows: false });
+        ).toEqual({ cols: 3, rows: 1 });
+      });
+
+      test('result satisfies cols * rows >= activeCount', () => {
+        const { computeGridDimensions } = loadModule();
+        for (let n = 1; n <= 12; n++) {
+          const r = computeGridDimensions({
+            activeCount: n,
+            maxColumns: 'auto',
+            maxRows: 'auto',
+            viewport: landscape
+          });
+          expect(r.cols * r.rows).toBeGreaterThanOrEqual(n);
+          expect(r.cols).toBeLessThanOrEqual(10);
+          expect(r.rows).toBeLessThanOrEqual(n);
+        }
       });
     });
 
@@ -218,7 +257,7 @@ describe('layout dimension helpers', () => {
             maxRows: 'auto',
             viewport: portrait
           })
-        ).toEqual({ cols: 1, rows: 5, fillRows: false });
+        ).toEqual({ cols: 1, rows: 5 });
       });
 
       test('3 columns, 7 streams \u2192 3 cols x 3 rows (last row partial)', () => {
@@ -230,7 +269,7 @@ describe('layout dimension helpers', () => {
             maxRows: 'auto',
             viewport: landscape
           })
-        ).toEqual({ cols: 3, rows: 3, fillRows: false });
+        ).toEqual({ cols: 3, rows: 3 });
       });
 
       test('column cap exceeds stream count \u2192 clamp to stream count', () => {
@@ -242,7 +281,7 @@ describe('layout dimension helpers', () => {
             maxRows: 'auto',
             viewport: landscape
           })
-        ).toEqual({ cols: 2, rows: 1, fillRows: false });
+        ).toEqual({ cols: 2, rows: 1 });
       });
     });
 
@@ -256,7 +295,7 @@ describe('layout dimension helpers', () => {
             maxRows: 1,
             viewport: landscape
           })
-        ).toEqual({ cols: 6, rows: 1, fillRows: true });
+        ).toEqual({ cols: 6, rows: 1 });
       });
 
       test('2 rows, 7 streams \u2192 4 cols x 2 rows (last cell empty)', () => {
@@ -269,7 +308,7 @@ describe('layout dimension helpers', () => {
             maxRows: 2,
             viewport: landscape
           })
-        ).toEqual({ cols: 4, rows: 2, fillRows: true });
+        ).toEqual({ cols: 4, rows: 2 });
       });
 
       test('row cap exceeds stream count \u2192 clamp', () => {
@@ -281,7 +320,7 @@ describe('layout dimension helpers', () => {
             maxRows: 5,
             viewport: landscape
           })
-        ).toEqual({ cols: 1, rows: 2, fillRows: true });
+        ).toEqual({ cols: 1, rows: 2 });
       });
     });
 

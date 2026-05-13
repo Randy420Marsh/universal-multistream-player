@@ -172,6 +172,32 @@
     </div>
   </div>
 
+  <div class="section">
+    <h2>Local network streaming</h2>
+    <label>
+      <input type="checkbox" id="localStreaming" />
+      Show "Share to local network" button in the player
+    </label>
+    <div class="hint">
+      When enabled, the multi-stream player shows a <strong>Share</strong> button in
+      the header. Clicking it opens instructions for viewing this player tab from
+      another device on your local network.
+      <br><br>
+      <strong>How it works (and why):</strong> Chrome extensions are sandboxed and
+      cannot bind a TCP/HTTP server on the local network themselves. Instead, the
+      Share button surfaces the two reliable, built-in options that work over LAN:
+      <ul style="margin: 4px 0 0 16px; padding: 0;">
+        <li><strong>Cast to a device</strong> (Chromecast / Google TV / Android TV /
+            most smart TVs): right-click the player tab → <em>Cast…</em>, or use
+            Chrome’s menu → <em>Save and share</em> → <em>Cast…</em>. The whole
+            tab streams to the picked device over your LAN.</li>
+        <li><strong>Mirror the screen</strong> using your OS (macOS AirPlay, Windows
+            “Cast to this PC” / Miracast, or KDE Connect on Linux). The remote
+            device then sees the player exactly as you do.</li>
+      </ul>
+    </div>
+  </div>
+
   <button id="save">Save</button>
   <span id="status"></span>
 

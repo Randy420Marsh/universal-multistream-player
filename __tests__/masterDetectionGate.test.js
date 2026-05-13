@@ -2,7 +2,7 @@
  * Unit tests for background.js master-detection gating.
  *
  * The gate refuses to open the player when:
- *   - the origin tab is on a known platform (Kick, Twitch, Chaturbate), AND
+ *   - the origin tab is on a known platform (Kick, Twitch), AND
  *   - the captured playlist URL scores < 2 (i.e. we only saw a rendition).
  *
  * On unknown sites the gate is permissive — whatever was captured is allowed.
@@ -18,13 +18,11 @@ describe('isKnownPlatformOrigin', () => {
   test('matches the bare apex domains', () => {
     expect(isKnownPlatformOrigin('kick.com')).toBe(true);
     expect(isKnownPlatformOrigin('twitch.tv')).toBe(true);
-    expect(isKnownPlatformOrigin('chaturbate.com')).toBe(true);
   });
 
   test('matches www and other subdomains', () => {
     expect(isKnownPlatformOrigin('www.twitch.tv')).toBe(true);
     expect(isKnownPlatformOrigin('player.kick.com')).toBe(true);
-    expect(isKnownPlatformOrigin('m.chaturbate.com')).toBe(true);
   });
 
   test('is case-insensitive', () => {
@@ -56,10 +54,16 @@ describe('isKnownPlatformOrigin', () => {
     expect(isKnownPlatformOrigin('example.com')).toBe(false);
   });
 
+  test('Chaturbate is NOT a gated platform (CDN blocks extension origin)', () => {
+    expect(isKnownPlatformOrigin('chaturbate.com')).toBe(false);
+    expect(isKnownPlatformOrigin('m.chaturbate.com')).toBe(false);
+  });
+
   test('exposes the suffix list for inspection', () => {
     expect(KNOWN_PLATFORM_HOST_SUFFIXES).toEqual(
-      expect.arrayContaining(['kick.com', 'twitch.tv', 'chaturbate.com'])
+      expect.arrayContaining(['kick.com', 'twitch.tv'])
     );
+    expect(KNOWN_PLATFORM_HOST_SUFFIXES).not.toContain('chaturbate.com');
   });
 });
 
@@ -80,7 +84,7 @@ describe('shouldGateOnMissingMaster', () => {
   const UNKNOWN_MASTER = 'https://cdn.example.com/stream/master.m3u8'; // score 2
   const UNKNOWN_RANDOM = 'https://example.com/random.m3u8'; // score 0
 
-  describe('known platforms — allow only master', () => {
+  describe('gated platforms (Kick, Twitch) — allow only master', () => {
     test('Kick + master → allowed', () => {
       expect(shouldGateOnMissingMaster(KICK_MASTER, 'kick.com')).toBe(false);
     });
@@ -103,8 +107,9 @@ describe('shouldGateOnMissingMaster', () => {
       expect(shouldGateOnMissingMaster(CHATURBATE_MASTER, 'chaturbate.com')).toBe(false);
     });
 
-    test('Chaturbate + rendition → gated', () => {
-      expect(shouldGateOnMissingMaster(CHATURBATE_RENDITION, 'chaturbate.com')).toBe(true);
+    test('Chaturbate + rendition → allowed (not gated)', () => {
+      // Chaturbate is no longer in the gated list — renditions play fine.
+      expect(shouldGateOnMissingMaster(CHATURBATE_RENDITION, 'chaturbate.com')).toBe(false);
     });
   });
 

@@ -11,7 +11,10 @@
     // Layout: at most ONE of these may be a number; the other must be 'auto'.
     // Both 'auto' means smart aspect-aware tiling.
     maxColumns: 'auto',
-    maxRows: 'auto'
+    maxRows: 'auto',
+    // Local-network streaming: shows a "Share" button in the player header
+    // that explains how to cast/mirror the tab to another LAN device.
+    localStreaming: false
   };
 
   function $(id) {
@@ -87,6 +90,7 @@
         scrollTitlesOnHover: DEFAULTS.scrollTitlesOnHover,
         maxColumns: DEFAULTS.maxColumns,
         maxRows: DEFAULTS.maxRows,
+        localStreaming: DEFAULTS.localStreaming,
         // Legacy:
         maxGridColumns: undefined,
         layoutMode: undefined
@@ -109,6 +113,9 @@
         const { maxColumns, maxRows } = migrateLayoutOptions(items);
         $('maxColumns').value = String(maxColumns);
         $('maxRows').value = String(maxRows);
+
+        const localCheckbox = $('localStreaming');
+        if (localCheckbox) localCheckbox.checked = !!items.localStreaming;
       }
     );
   }
@@ -134,6 +141,9 @@
       $('maxRows').value = 'auto';
     }
 
+    const localCheckbox = $('localStreaming');
+    const localStreaming = !!(localCheckbox && localCheckbox.checked);
+
     chrome.storage.sync.set(
       {
         multiPlayer,
@@ -141,7 +151,8 @@
         retryMaxAttempts,
         scrollTitlesOnHover,
         maxColumns,
-        maxRows
+        maxRows,
+        localStreaming
       },
       () => {
         // Clean up legacy keys so storage doesn't accumulate dead values.

@@ -7,7 +7,10 @@
  * safely in jsdom.
  */
 
-const { scorePlaylistUrl } = require('../background');
+const {
+  scorePlaylistUrl,
+  isAudioChunklistUrl
+} = require('../background');
 
 describe('scorePlaylistUrl', () => {
   describe('score 3 — master playlists', () => {
@@ -24,12 +27,8 @@ describe('scorePlaylistUrl', () => {
     });
   });
 
-  describe('score 2 — generic / chaturbate masters', () => {
-    test('Chaturbate llhls.m3u8 master', () => {
-      const url =
-        'https://edge1-sof.live.mmcdn.com/live-edge/amlst:somemodel-sd-12345abcdef/llhls.m3u8';
-      expect(scorePlaylistUrl(url)).toBe(2);
-    });
+  describe('score 2 — generic masters', () => {
+    // NOTE: llhls.m3u8 (Chaturbate) is intentionally score 0 — see score 0 block below.
 
     test('Generic /index.m3u8 master', () => {
       expect(scorePlaylistUrl('https://cdn.example.com/stream/index.m3u8')).toBe(2);
@@ -69,9 +68,24 @@ describe('scorePlaylistUrl', () => {
         'https://edge1-sof.live.mmcdn.com/live-edge/amlst:somemodel-sd-12345abcdef/chunklist_b1000000_video_4_llhls.m3u8';
       expect(scorePlaylistUrl(url)).toBe(1);
     });
+
+    test('Chaturbate audio chunklist scores 0 (stored separately)', () => {
+      const url =
+        'https://edge1-sof.live.mmcdn.com/live-edge/amlst:somemodel-sd-12345abcdef/chunklist_6_audio_6071953471345880055_llhls.m3u8?session=abc';
+      expect(scorePlaylistUrl(url)).toBe(0);
+    });
   });
 
   describe('score 0 — unknown / fallback', () => {
+    test('Chaturbate llhls.m3u8 master scores 0 (CDN blocks it from extension origin)', () => {
+      // llhls.m3u8 is Chaturbate\'s master playlist, but it can\'t be fetched from
+      // chrome-extension:// origin due to CDN Referer/Origin checks. Scoring it 0
+      // ensures the chunklist rendition (score 1) replaces it when both are captured.
+      const url =
+        'https://edge1-sof.live.mmcdn.com/live-edge/amlst:somemodel-sd-12345abcdef/llhls.m3u8';
+      expect(scorePlaylistUrl(url)).toBe(0);
+    });
+
     test('returns 0 for an arbitrary unknown m3u8 URL', () => {
       expect(scorePlaylistUrl('https://example.com/some/random.m3u8')).toBe(0);
     });
@@ -92,5 +106,33 @@ describe('scorePlaylistUrl', () => {
       const url = 'https://usher.ttvnw.net/api/v2/channel/hls/foo.m3u8?token=%7B%22chunklist%22%3A1%7D';
       expect(scorePlaylistUrl(url)).toBe(3);
     });
+  });
+});
+
+describe('isAudioChunklistUrl', () => {
+  test('detects Chaturbate audio chunklist', () => {
+    const url =
+      'https://edge13-hel.live.mmcdn.com/v1/edge/streams/origin.model.abc/chunklist_6_audio_6071953471345880055_llhls.m3u8?session=f275e22b';
+    expect(isAudioChunklistUrl(url)).toBe(true);
+  });
+
+  test('returns false for video chunklist', () => {
+    const url =
+      'https://edge13-hel.live.mmcdn.com/v1/edge/streams/origin.model.abc/chunklist_3_video_6071953471345880055_llhls.m3u8?session=f275e22b';
+    expect(isAudioChunklistUrl(url)).toBe(false);
+  });
+
+  test('returns false for master playlist', () => {
+    const url =
+      'https://edge13-hel.live.mmcdn.com/v1/edge/streams/origin.model.abc/llhls.m3u8?token=jwt';
+    expect(isAudioChunklistUrl(url)).toBe(false);
+  });
+
+  test('returns false for non-URL', () => {
+    expect(isAudioChunklistUrl('not a url')).toBe(false);
+  });
+
+  test('returns false for empty string', () => {
+    expect(isAudioChunklistUrl('')).toBe(false);
   });
 });

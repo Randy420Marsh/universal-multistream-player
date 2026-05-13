@@ -3,9 +3,26 @@
 const LOG_PREFIX = '[HLSMulti:bg]';
 
 const playlistsByTab = new Map();
-// latestByOriginHost maps originHost -> { playlistUrl, originUrl, tabId, seenAt }
+// latestByOriginHost maps originHost -> { playlistUrl, audioUrl, originUrl, tabId, seenAt }
 const latestByOriginHost = new Map();
 let playerTabId = null;
+
+/**
+ * Returns true if the URL looks like an audio-only chunklist rendition.
+ * These are separate audio streams used by platforms like Chaturbate where
+ * audio is delivered as a distinct HLS stream alongside video-only chunklists.
+ * We store these separately so the player can build a synthetic master playlist.
+ */
+function isAudioChunklistUrl(url) {
+  try {
+    const path = new URL(url).pathname.toLowerCase();
+    // Chaturbate pattern: chunklist_N_audio_<opaque>_llhls.m3u8
+    if (path.includes('/chunklist_') && path.includes('_audio_')) return true;
+    // Generic audio chunklist patterns
+    if (/\/chunklist[^/]*_audio[^/]*\.m3u8/i.test(path)) return true;
+    return false;
+  } catch { return false; }
+}
 
 /**
  * Returns a numeric "rank" for an HLS URL — higher = more preferred (master > rendition).
@@ -14,10 +31,12 @@ let playerTabId = null;
  * Ranking heuristics:
  *  3 – Kick master  (*.playback.live-video.net/api/video/v1/…channel….m3u8)
  *  3 – Twitch master (usher.ttvnw.net/…)
- *  2 – Generic master-looking path (contains no opaque rendition markers)
- *  1 – Known rendition patterns (playlist.live-video.net, playlist.ttvnw.net,
- *       chunklist, llhls.m3u8, index.m3u8 …)
- *  0 – Fallback / unknown
+ *  2 – Generic master-looking path (/index.m3u8, /master.m3u8, /variant.m3u8)
+ *  1 – Known video rendition patterns (playlist.live-video.net, playlist.ttvnw.net,
+ *       chunklist with _video_ …)
+ *  0 – Fallback / unknown, llhls.m3u8 (Chaturbate master — CDN blocks it
+ *       from chrome-extension:// origin), AND audio-only chunklists (stored
+ *       separately, not used as the primary URL)
  */
 function scorePlaylistUrl(url) {
   try {
@@ -36,10 +55,13 @@ function scorePlaylistUrl(url) {
       return 3;
     }
 
-    // Chaturbate master (llhls.m3u8 at the root of a stream path)
-    if (path.endsWith('/llhls.m3u8')) {
-      return 2;
-    }
+    // NOTE: llhls.m3u8 (Chaturbate's master playlist) is intentionally NOT
+    // given a high score here. Although it is a master playlist, fetching it
+    // from the chrome-extension:// origin fails on Chaturbate CDNs due to
+    // Referer/Origin checks. The chunklist rendition plays fine on its own and
+    // scores 1 (below), so it will replace any llhls.m3u8 entry that was
+    // captured first (because 1 >= 0 triggers replacement). Scoring llhls.m3u8
+    // at 0 ensures the chunklist always wins when both URLs are captured.
 
     // Known rendition/sub-playlist patterns → low score
     // Kick renditions:   *.playlist.live-video.net/v1/playlist/…
@@ -51,9 +73,12 @@ function scorePlaylistUrl(url) {
       return 1;
     }
 
-    // Chaturbate chunklist renditions
+    // Chaturbate / generic chunklist renditions
     if (path.includes('/chunklist')) {
-      return 1;
+      // Audio-only chunklists are stored separately (see isAudioChunklistUrl),
+      // not as the primary URL. Score 0 so they never replace a video URL.
+      if (path.includes('_audio_')) return 0;
+      return 1; // video chunklist
     }
 
     // Generic: treat index.m3u8 / variant.m3u8 at the same level as a master
@@ -78,10 +103,16 @@ function scorePlaylistUrl(url) {
  * Match is by suffix: "twitch.tv" matches "www.twitch.tv" and "twitch.tv".
  * Other sites are not gated — whatever we capture is used as-is.
  */
+// Only gate platforms where a master playlist is REQUIRED for quality
+// switching to work AND the rendition token is opaque (so there's no way to
+// reconstruct the master from a rendition).  Chaturbate is intentionally
+// excluded: its chunklist rendition URLs play perfectly fine on their own
+// (they contain the full stream), and the master (llhls.m3u8) may not be
+// fetchable from the extension's chrome-extension:// origin due to CDN
+// Referer/Origin checks.
 const KNOWN_PLATFORM_HOST_SUFFIXES = [
   'kick.com',
-  'twitch.tv',
-  'chaturbate.com'
+  'twitch.tv'
 ];
 
 function isKnownPlatformOrigin(originHost) {
@@ -183,28 +214,63 @@ chrome.webRequest.onCompleted.addListener(
       }
 
       const incomingScore = scorePlaylistUrl(details.url);
+      const isAudio = isAudioChunklistUrl(details.url);
+
       const existing = playlistsByTab.get(details.tabId);
       const existingScore = existing ? scorePlaylistUrl(existing.url) : -1;
 
-      // Only replace the stored URL if the new one is at least as good a candidate.
-      // This ensures a master playlist (score 3) is never overwritten by a rendition
-      // (score 1) that arrives later.
-      if (incomingScore >= existingScore) {
+      // Audio chunklists are stored in a separate `audioUrl` field — they
+      // never replace the primary (video) URL.
+      if (isAudio) {
+        if (existing) {
+          // Always update the audio URL — we want the freshest one.
+          existing.audioUrl = details.url;
+          existing.seenAt = now;
+        } else {
+          playlistsByTab.set(details.tabId, {
+            url: details.url,
+            audioUrl: details.url,
+            seenAt: now,
+            originHost,
+            originUrl
+          });
+        }
+      } else if (incomingScore >= existingScore) {
+        // Only replace the stored video URL if the new one is at least as good.
+        // Preserve any existing audioUrl across video URL updates.
+        const existingAudioUrl = existing ? existing.audioUrl : undefined;
         playlistsByTab.set(details.tabId, {
           url: details.url,
+          audioUrl: existingAudioUrl || null,
           seenAt: now,
           originHost,
           originUrl
         });
       }
 
-      // Also track latest by origin host (for rare cases / fallback)
+      // Also track latest by origin host (for fallback)
       if (originHost) {
         const latestEntry = latestByOriginHost.get(originHost);
         const latestScore = latestEntry ? scorePlaylistUrl(latestEntry.playlistUrl) : -1;
-        if (incomingScore >= latestScore) {
+        if (isAudio) {
+          // Update the audioUrl on the origin entry without changing the video URL
+          if (latestEntry) {
+            latestEntry.audioUrl = details.url;
+            latestEntry.seenAt = now;
+          } else {
+            latestByOriginHost.set(originHost, {
+              playlistUrl: details.url,
+              audioUrl: details.url,
+              originUrl,
+              tabId: details.tabId,
+              seenAt: now
+            });
+          }
+        } else if (incomingScore >= latestScore) {
+          const existingOriginAudioUrl = latestEntry ? latestEntry.audioUrl : null;
           latestByOriginHost.set(originHost, {
             playlistUrl: details.url,
+            audioUrl: existingOriginAudioUrl || null,
             originUrl,
             tabId: details.tabId,
             seenAt: now
@@ -230,16 +296,19 @@ chrome.webRequest.onCompleted.addListener(
 }
 
 if (hasChrome && chrome.tabs && chrome.tabs.onRemoved) {
-// Clean up when tabs close
+// Clean up when tabs close.
+//
+// IMPORTANT: We intentionally do NOT evict `latestByOriginHost` here.
+// The player needs to be able to refresh a stream's URL even after the
+// user closes the source tab — e.g. they open kick.com/foo, wait for the
+// stream to play in the multi-player, then close the kick.com tab. The
+// captured URL is still perfectly valid (until the token expires) and is
+// the only thing that lets reload / reconnect work.
+//
+// `playlistsByTab` IS cleared because per-tab entries can't survive the
+// tab — the tabId becomes stale and may be reused for a different page.
 chrome.tabs.onRemoved.addListener((tabId) => {
   playlistsByTab.delete(tabId);
-
-  for (const [host, latest] of latestByOriginHost.entries()) {
-    if (latest.tabId === tabId) {
-      latestByOriginHost.delete(host);
-      log('Cleared latest playlist for host after tab close', host);
-    }
-  }
 
   if (playerTabId === tabId) {
     playerTabId = null;
@@ -254,7 +323,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
-  // Player asking for latest playlist for a specific tab (preferred path)
+  // Player asking for latest playlist for a specific tab (preferred path).
+  //
+  // If the tab is gone (closed/navigated), fall back to the per-origin cache
+  // using the originHost the player remembers — this keeps reload working
+  // even after the source tab is closed.
   if (msg.type === 'getLatestPlaylistForTab') {
     const tabId = msg.tabId;
     if (tabId == null || tabId < 0) { // eslint-disable-line eqeqeq
@@ -262,17 +335,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     const entry = playlistsByTab.get(tabId);
-    if (!entry || !entry.url) {
-      sendResponse({ ok: false, error: 'NO_PLAYLIST_FOR_TAB' });
+    if (entry && entry.url) {
+      sendResponse({
+        ok: true,
+        playlistUrl: entry.url,
+        audioUrl: entry.audioUrl || null,
+        originUrl: entry.originUrl || null,
+        originHost: entry.originHost || null,
+        seenAt: entry.seenAt || null,
+        source: 'tab'
+      });
       return;
     }
-    sendResponse({
-      ok: true,
-      playlistUrl: entry.url,
-      originUrl: entry.originUrl || null,
-      originHost: entry.originHost || null,
-      seenAt: entry.seenAt || null
-    });
+    // Fallback: if caller supplied an originHost hint, try the per-origin
+    // cache. (Player.js sends this from `stream.originHost`.)
+    if (msg.originHost) {
+      const originEntry = latestByOriginHost.get(msg.originHost);
+      if (originEntry && originEntry.playlistUrl) {
+        sendResponse({
+          ok: true,
+          playlistUrl: originEntry.playlistUrl,
+          audioUrl: originEntry.audioUrl || null,
+          originUrl: originEntry.originUrl || null,
+          originHost: msg.originHost,
+          seenAt: originEntry.seenAt || null,
+          source: 'origin-fallback'
+        });
+        return;
+      }
+    }
+    sendResponse({ ok: false, error: 'NO_PLAYLIST_FOR_TAB' });
     return;
   }
 
@@ -291,6 +383,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({
       ok: true,
       playlistUrl: entry.playlistUrl,
+      audioUrl: entry.audioUrl || null,
       originUrl: entry.originUrl,
       originHost: host,
       seenAt: entry.seenAt
@@ -346,6 +439,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     let playerUrl = chrome.runtime.getURL(
       'player.html?src=' + encodeURIComponent(playlistUrl)
     );
+    if (entry.audioUrl) {
+      playerUrl += '&audioUrl=' + encodeURIComponent(entry.audioUrl);
+    }
     if (originPageUrl) {
       playerUrl += '&origin=' + encodeURIComponent(originPageUrl);
     }
@@ -407,6 +503,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         {
           type: 'addStream',
           url: playlistUrl,
+          audioUrl: entry.audioUrl || null,
           originPageUrl,
           originHost,
           originTitle,
@@ -522,6 +619,7 @@ if (typeof module !== 'undefined' && module.exports) {
     scorePlaylistUrl,
     isKnownPlatformOrigin,
     shouldGateOnMissingMaster,
+    isAudioChunklistUrl,
     KNOWN_PLATFORM_HOST_SUFFIXES
   };
 }

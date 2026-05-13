@@ -73,11 +73,13 @@ describe('importLayoutFromText', () => {
       'https://example.com/page',
       'example.com',
       'Example',
-      7
+      7,
+      null
     );
     expect(addStreamFn).toHaveBeenNthCalledWith(
       2,
       'https://example.com/two.m3u8',
+      null,
       null,
       null,
       null,

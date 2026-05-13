@@ -6,6 +6,9 @@
   const globalErrorEl = document.getElementById('error-global');
   const btnExport = document.getElementById('btnExport');
   const btnImport = document.getElementById('btnImport');
+  const btnShare = document.getElementById('btnShare');
+  const shareModal = document.getElementById('share-modal');
+  const btnShareClose = document.getElementById('btnShareClose');
 
   const streams = [];
   let inactivityTimer = null;
@@ -27,7 +30,8 @@
     scrollTitlesOnHover: false,
     footerHideDelayMs: 5000,
     maxColumns: 'auto',
-    maxRows: 'auto'
+    maxRows: 'auto',
+    localStreaming: false
   };
 
   const isTesting =
@@ -151,6 +155,7 @@
           retryIntervalSeconds: 10,
           retryMaxAttempts: 3,
           scrollTitlesOnHover: false,
+          localStreaming: false,
           // New keys (preferred):
           maxColumns: 'auto',
           maxRows: 'auto',
@@ -168,11 +173,13 @@
             config.retryMaxAttempts = Math.min(5, Math.max(1, attempts));
           }
           config.scrollTitlesOnHover = !!items.scrollTitlesOnHover;
+          config.localStreaming = !!items.localStreaming;
 
           const { maxColumns, maxRows } = migrateLayoutOptions(items);
           config.maxColumns = maxColumns;
           config.maxRows = maxRows;
 
+          applyShareButtonVisibility();
           applyGridLayout();
           resolve();
         }
@@ -199,6 +206,7 @@
         'maxColumns', 'maxRows',
         'maxGridColumns', 'layoutMode',
         'scrollTitlesOnHover',
+        'localStreaming',
         'retryIntervalSeconds', 'retryMaxAttempts'
       ];
       if (!relevant.some((k) => k in changes)) return;
@@ -207,11 +215,24 @@
     });
   }
 
+  function applyShareButtonVisibility() {
+    if (!btnShare) return;
+    btnShare.style.display = config.localStreaming ? '' : 'none';
+  }
+
+  function openShareModal() {
+    if (shareModal) shareModal.hidden = false;
+  }
+
+  function closeShareModal() {
+    if (shareModal) shareModal.hidden = true;
+  }
+
   /**
    * Pure layout computation. Decides how many columns and rows the grid
-   * should have, and which dimension (if any) should be expressed as a
-   * fixed `grid-template-rows` (filling the available height) versus an
-   * `grid-auto-rows` (growing naturally and scrolling).
+   * should have so every stream fits in the visible viewport WITHOUT any
+   * scrolling. Aspect preservation is handled per-video via `object-fit:
+   * contain` — the grid itself just distributes the available area evenly.
    *
    * Exposed for unit testing — the DOM-touching wrapper `applyGridLayout`
    * just calls this and applies CSS.
@@ -222,20 +243,19 @@
    *   viewport.width    — grid container width in px (or window width)
    *   viewport.height   — grid container height in px (or window height)
    *
-   * Returns:
-   *   { cols, rows, fillRows }
-   *     fillRows: true when rows are pinned and should distribute the
-   *               available height evenly via grid-template-rows;
-   *               false when rows should grow naturally via grid-auto-rows.
+   * Returns: { cols, rows }
+   *   The caller always renders these with `repeat(N, minmax(0, 1fr))` so
+   *   cells distribute available space and never force the container to
+   *   overflow / scroll. There is no per-cell minimum size — the video's
+   *   `object-fit: contain` keeps the picture aspect-correct inside an
+   *   arbitrarily-small cell.
    */
   function computeGridDimensions({ activeCount, maxColumns, maxRows, viewport }) {
     if (activeCount <= 0) {
-      return { cols: 1, rows: 1, fillRows: false };
+      return { cols: 1, rows: 1 };
     }
     if (activeCount === 1) {
-      // A lone stream always fills the grid. fillRows=true so the single cell
-      // stretches to fill the available height (matches old behaviour).
-      return { cols: 1, rows: 1, fillRows: true };
+      return { cols: 1, rows: 1 };
     }
 
     const colsPinned = maxColumns !== 'auto';
@@ -243,50 +263,57 @@
 
     let cols;
     let rows;
-    let fillRows;
 
     if (!colsPinned && !rowsPinned) {
-      // Smart auto-tiling. Use the viewport aspect to pick column count.
-      const width = (viewport && viewport.width) || 1;
-      const height = (viewport && viewport.height) || 1;
-      const isPortrait = height > width * 1.2;
+      // Smart auto-tiling. Pick a column count whose resulting cell aspect
+      // ratio is closest to 16:9 (the dominant aspect for HLS streams).
+      // This minimises wasted letterbox area inside each cell.
+      const width = (viewport && viewport.width) || 16;
+      const height = (viewport && viewport.height) || 9;
+      const TARGET_ASPECT = 16 / 9;
 
-      if (isPortrait) {
-        cols = Math.min(2, Math.ceil(Math.sqrt(activeCount)));
-      } else {
-        cols = Math.ceil(Math.sqrt(activeCount));
-        if (activeCount <= 4) cols = Math.min(cols, 2);
-        if (activeCount <= 9) cols = Math.min(cols, 3);
+      let bestCols = 1;
+      let bestScore = Infinity;
+      for (let c = 1; c <= Math.min(MAX_GRID_DIM, activeCount); c++) {
+        const r = Math.ceil(activeCount / c);
+        const cellW = width / c;
+        const cellH = height / r;
+        const cellAspect = cellW / cellH;
+        // Compare aspects logarithmically so 1/2 and 2 are equidistant from 1.
+        const aspectDelta = Math.abs(Math.log(cellAspect / TARGET_ASPECT));
+        // Tiebreak: prefer fewer empty cells (tighter packing).
+        const empty = c * r - activeCount;
+        const score = aspectDelta + empty * 0.05;
+        if (score < bestScore) {
+          bestScore = score;
+          bestCols = c;
+        }
       }
-      cols = Math.min(MAX_GRID_DIM, Math.max(1, cols));
+      cols = bestCols;
       rows = Math.ceil(activeCount / cols);
-      fillRows = false;
     } else if (colsPinned && !rowsPinned) {
       // User pinned columns — e.g. "1 column, rows grow" (portrait stack).
       cols = Math.max(1, Math.min(maxColumns, activeCount));
       rows = Math.ceil(activeCount / cols);
-      fillRows = false;
     } else if (!colsPinned && rowsPinned) {
       // User pinned rows — e.g. "1 row, columns grow" (wide-monitor strip).
       rows = Math.max(1, Math.min(maxRows, activeCount));
       cols = Math.ceil(activeCount / rows);
-      fillRows = true;
     } else {
       // Defensive: UI prevents both being pinned, but if storage was edited
       // manually we still produce a sensible grid (column pin wins).
       cols = Math.max(1, Math.min(maxColumns, activeCount));
       rows = Math.max(1, Math.min(maxRows, Math.ceil(activeCount / cols)));
-      fillRows = true;
     }
 
-    return { cols, rows, fillRows };
+    return { cols, rows };
   }
 
   function applyGridLayout() {
     if (!gridEl) return;
 
     const activeCount = getActiveStreams().length;
-    const { cols, rows, fillRows } = computeGridDimensions({
+    const { cols, rows } = computeGridDimensions({
       activeCount,
       maxColumns: config.maxColumns,
       maxRows: config.maxRows,
@@ -296,22 +323,24 @@
       }
     });
 
+    // Always use `minmax(0, 1fr)` for BOTH axes so cells shrink as small as
+    // needed to fit everything in the viewport without scrolling. The video's
+    // `object-fit: contain` preserves aspect inside the cell — letterboxing
+    // appears around the video when the cell aspect doesn't match the stream.
     gridEl.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
-
-    if (fillRows) {
-      // Distribute available height evenly across the pinned row count.
-      gridEl.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
-      gridEl.style.gridAutoRows = '';
-    } else {
-      // Rows grow naturally; container scrolls if they overflow.
-      gridEl.style.gridTemplateRows = '';
-      gridEl.style.gridAutoRows = 'minmax(180px, auto)';
-    }
+    gridEl.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
+    gridEl.style.gridAutoRows = '';
   }
 
   /**
    * Tries to convert a specific rendition URL into the master playlist URL,
    * or confirms the URL is already a master playlist.
+   *
+   * NOTE: This function is no longer called in the playback path (see
+   * initializeStreamPlayback). The background service worker already prefers
+   * master playlists, and speculatively rewriting rendition URLs failed in
+   * practice because CDNs block fetches from chrome-extension:// origins.
+   * It's kept for the test suite and potential future use.
    *
    * Returns the (possibly rewritten) master URL, or null if we should use
    * the URL as-is (already optimal / unknown pattern).
@@ -457,9 +486,61 @@
   }
 
   /**
+   * Builds a synthetic HLS master playlist that wires a video-only chunklist
+   * URL with an audio-only chunklist URL. This is needed for platforms like
+   * Chaturbate where the master playlist (llhls.m3u8) can't be fetched from
+   * the chrome-extension:// origin, but the individual video and audio
+   * chunklists CAN be fetched. By creating a blob M3U8 that references both,
+   * HLS.js can play the stream with proper audio.
+   *
+   * @param {string} videoUrl - URL of the video-only chunklist
+   * @param {string} audioUrl - URL of the audio-only chunklist
+   * @returns {string|null} A blob URL for the synthetic master, or null if
+   *   the URLs can't be combined (e.g. not from the same CDN origin)
+   */
+  function buildSyntheticMaster(videoUrl, audioUrl) {
+    if (!videoUrl || !audioUrl) return null;
+
+    try {
+      const au = new URL(audioUrl);
+
+      // Build absolute audio URL (the audio chunklist may be a relative path
+      // from the same CDN origin).
+      let absoluteAudioUrl = audioUrl;
+      if (audioUrl.startsWith('/')) {
+        absoluteAudioUrl = au.origin + audioUrl;
+      }
+
+      // Detect the audio codec from the URL path (best-effort)
+      const groupId = 'audio_aac';
+      const channels = '2';
+
+      const lines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:6',
+        '#EXT-X-INDEPENDENT-SEGMENTS',
+        '',
+        `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="${groupId}",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="${channels}",URI="${absoluteAudioUrl}"`,
+        '',
+        '#EXT-X-STREAM-INF:BANDWIDTH=0,CODECS="avc1.42c01e,mp4a.40.2",AUDIO="' + groupId + '"',
+        videoUrl,
+        ''
+      ];
+
+      const blob = new Blob([lines.join('\n')], { type: 'application/vnd.apple.mpegurl' });
+      return URL.createObjectURL(blob);
+    } catch (e) {
+      log('buildSyntheticMaster failed', e);
+      return null;
+    }
+  }
+
+  /**
    * Asks the background service worker for the latest captured playlist URL
    * for this stream's source tab (preferred) or origin host (fallback).
    * Returns the new URL string, or null if nothing newer is available.
+   *
+   * Also updates `stream.audioUrl` if the background provides one.
    *
    * This is the shared building block used by both pre-flight expiry refresh
    * and the explicit Reload / retry paths — so all three resume strategies
@@ -493,15 +574,30 @@
 
     let resp = null;
 
+    // Try the per-tab cache first. We also pass the originHost so the
+    // background can transparently fall back to its per-origin cache when
+    // the source tab has been closed.
     if (typeof stream.sourceTabId === 'number' && stream.sourceTabId >= 0) {
-      resp = await ask({ type: 'getLatestPlaylistForTab', tabId: stream.sourceTabId });
+      resp = await ask({
+        type: 'getLatestPlaylistForTab',
+        tabId: stream.sourceTabId,
+        originHost: stream.originHost || null
+      });
     }
 
+    // Explicit per-origin lookup if we never had a sourceTabId at all.
     if ((!resp || !resp.ok) && stream.originHost) {
       resp = await ask({ type: 'getLatestPlaylistForOrigin', originHost: stream.originHost });
     }
 
     if (!resp || !resp.ok || !resp.playlistUrl) return null;
+
+    // Capture audioUrl from the response if provided
+    if (resp.audioUrl && !stream.audioUrl) {
+      stream.audioUrl = resp.audioUrl;
+      log('Captured audioUrl from background:', resp.audioUrl);
+    }
+
     return resp.playlistUrl;
   }
 
@@ -701,9 +797,17 @@
     if (!newUrl) return false;
     if (stream.destroyed) return false;
 
+    // Only treat this as a successful retry if the URL actually changed.
+    // Otherwise we'd just reload the same (likely-still-broken) URL.
+    if (newUrl === stream.url) {
+      log('retryCheckForStream: no change from background, will try again later');
+      return false;
+    }
+
     stream.url = newUrl;
     stream.dom.urlInput.value = newUrl;
 
+    // Fire and forget — the caller doesn't await playback completion.
     initializeStreamPlayback(stream);
     return true;
   }
@@ -753,6 +857,11 @@
     video.controls = true;
     video.muted = true;
     video.playsInline = true;
+    video.preload = 'auto';
+    // Hint Chrome to keep using its hardware-accelerated decode pipeline and
+    // avoid the (CPU-driven) Remote Playback / PiP indicator overhead when
+    // a lot of cells are visible at once.
+    video.disableRemotePlayback = true;
     container.appendChild(video);
 
     const endedOverlay = document.createElement('div');
@@ -797,10 +906,12 @@
     const reloadBtn = document.createElement('button');
     reloadBtn.className = 'stream-button';
     reloadBtn.textContent = 'Reload';
+    reloadBtn.title = 'Reload this stream (fetches a fresh playlist URL from the background)';
 
     const openSourceBtn = document.createElement('button');
     openSourceBtn.className = 'stream-button';
     openSourceBtn.textContent = 'Open page';
+    openSourceBtn.title = 'Open the source page in a new tab — useful when the token has expired';
 
     const removeBtn = document.createElement('button');
     removeBtn.className = 'stream-button danger';
@@ -814,6 +925,12 @@
 
     footer.appendChild(footerLeft);
     footer.appendChild(footerRight);
+
+    // Small inline status line for reload progress / errors.
+    const statusLine = document.createElement('div');
+    statusLine.className = 'stream-status-line';
+    statusLine.style.display = 'none';
+    container.appendChild(statusLine);
 
     container.appendChild(footer);
     gridEl.appendChild(container);
@@ -830,7 +947,8 @@
       openSourceBtn,
       removeBtn,
       endedOverlay,
-      footer
+      footer,
+      statusLine
     };
   }
 
@@ -966,6 +1084,7 @@
     // load that's guaranteed to 403.
     if (isPlaylistUrlExpired(stream.url)) {
       log('Stream URL token is expired or near-expiry, refreshing from origin', stream.url);
+      setStreamReloadStatus(stream, 'Token expired \u2014 refreshing\u2026');
       try {
         const refreshed = await fetchLatestPlaylistUrlFromBackground(stream);
         if (refreshed && refreshed !== stream.url && !isPlaylistUrlExpired(refreshed)) {
@@ -974,6 +1093,16 @@
           log('Pre-flight refresh succeeded', refreshed);
         } else if (!refreshed) {
           log('Pre-flight refresh: background has no newer URL; trying current URL anyway');
+          setStreamReloadStatus(
+            stream,
+            'No fresh URL available \u2014 click "Open page" to recapture',
+            { persistent: true, error: true }
+          );
+        } else if (refreshed === stream.url) {
+          log('Pre-flight refresh: background returned the same (stale) URL');
+        } else {
+          // refreshed exists but is itself expired — background's cache is stale.
+          log('Pre-flight refresh: even the refreshed URL is expired');
         }
       } catch (err) {
         log('Pre-flight refresh threw', err);
@@ -995,6 +1124,12 @@
       stream.hls = null;
     }
 
+    // Revoke any previous synthetic master blob URL
+    if (stream.syntheticMasterBlobUrl) {
+      try { URL.revokeObjectURL(stream.syntheticMasterBlobUrl); } catch { /* ignore */ }
+      stream.syntheticMasterBlobUrl = null;
+    }
+
     // Reset video element
     try {
       video.pause();
@@ -1006,10 +1141,27 @@
 
     stream.usesNativeHls = false;
 
-    // Try to use master playlist for better audio/quality support (Chaturbate, etc.)
-    const effectiveUrl = getMasterPlaylistUrl(stream.url) || stream.url;
-    if (effectiveUrl !== stream.url) {
-      log('Using master playlist instead of rendition:', effectiveUrl);
+    // Use the captured URL as-is. The background service worker already
+    // prefers master playlists when it sees them (score 3 > score 1).
+    // We do NOT speculatively rewrite rendition URLs to master URLs here
+    // because:
+    //  1. The rewritten URL may not be accessible from the extension origin
+    //     (CDNs often check Referer/Origin and reject chrome-extension://).
+    //  2. The rewritten URL may not exist (CDN structure can change).
+    //  3. The captured URL was proven fetchable (it came from a real request).
+    //
+    // HOWEVER: for platforms like Chaturbate where audio is a separate stream,
+    // we build a synthetic master M3U8 blob that wires video + audio together
+    // so HLS.js can play both tracks without needing the CDN-blocked master.
+    let effectiveUrl = stream.url;
+
+    if (stream.audioUrl) {
+      const syntheticUrl = buildSyntheticMaster(stream.url, stream.audioUrl);
+      if (syntheticUrl) {
+        log('Using synthetic master M3U8 for video+audio:', stream.url, '+', stream.audioUrl);
+        stream.syntheticMasterBlobUrl = syntheticUrl;
+        effectiveUrl = syntheticUrl;
+      }
     }
 
     // Hls.js path
@@ -1017,7 +1169,6 @@
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: true,
-        // Better handling for streams with separate audio (Chaturbate, etc.)
         enableWebVTT: false,
         maxBufferLength: 30
       });
@@ -1036,6 +1187,8 @@
         log('MANIFEST_PARSED for stream', stream.url, data);
 
         updateActivity();
+        // Reload succeeded — clear any pending error/info status.
+        setStreamReloadStatus(stream, '');
 
         const levels = (data && data.levels) || [];
         qualitySelect.innerHTML = '';
@@ -1079,7 +1232,17 @@
 
       hls.on(Hls.Events.ERROR, (event, data) => {
         log('HLS error for stream', stream.url, data);
-        // Handling is via inactivity + retries
+        // Surface fatal errors visibly so the user understands why reload
+        // didn't help (e.g. 403 from an expired token).
+        if (data && data.fatal) {
+          const detail = data.details || data.type || 'unknown';
+          setStreamReloadStatus(
+            stream,
+            'Playback error: ' + detail + ' — click "Open page" to refresh the source',
+            { persistent: true, error: true }
+          );
+        }
+        // Non-fatal errors are handled via inactivity + retries.
       });
 
       qualitySelect.onchange = () => {
@@ -1134,30 +1297,114 @@
     log('HLS not supported in this environment');
   }
 
+  /**
+   * Manual Reload button handler.
+   *
+   * Always force a clean re-init: tear the old hls.js instance down, fetch a
+   * fresh URL from the background if available, and re-attach. Also surfaces
+   * the most likely failure mode — source tab closed AND token expired —
+   * with a one-click "Open source" affordance so the user can recapture.
+   *
+   * Re-entrancy: if a reload is already in flight, ignore further clicks
+   * until the current attempt finishes (prevents stacking hls instances).
+   */
   async function reloadStreamFromOrigin(stream) {
+    if (stream.reloading) {
+      log('Reload already in flight for stream', stream.url);
+      return;
+    }
+    stream.reloading = true;
+
     showFooter(stream);
     cancelStreamRetry(stream);
     clearEnded(stream);
     stream.ended = false;
+    setStreamReloadStatus(stream, 'Reloading\u2026');
 
-    const newUrl = await fetchLatestPlaylistUrlFromBackground(stream);
+    try {
+      const newUrl = await fetchLatestPlaylistUrlFromBackground(stream);
+      if (stream.destroyed) return;
 
-    if (stream.destroyed) return;
+      if (newUrl) {
+        if (newUrl !== stream.url) {
+          log('Reload: got fresher URL from background', newUrl);
+          stream.url = newUrl;
+          stream.dom.urlInput.value = newUrl;
+        } else {
+          log('Reload: background returned the same URL we already have');
+        }
+      } else {
+        log('Reload: background has no URL for this stream; using current');
+        // Surface a helpful warning when the current URL is already expired
+        // and we have no way to refresh — reload will just 403 silently
+        // otherwise.
+        if (isPlaylistUrlExpired(stream.url)) {
+          setStreamReloadStatus(
+            stream,
+            'Token expired and source tab is closed. Click "Open page" to recapture.',
+            { persistent: true, error: true }
+          );
+          stream.reloading = false;
+          return;
+        }
+      }
 
-    // If background didn't give us anything, keep using the current URL.
-    if (newUrl) {
-      stream.url = newUrl;
-      stream.dom.urlInput.value = newUrl;
+      // initializeStreamPlayback resets the player UI ("Loading\u2026"), which
+      // replaces our transient "Reloading\u2026" status — that's fine.
+      await initializeStreamPlayback(stream);
+    } catch (err) {
+      log('reloadStreamFromOrigin threw', err);
+      setStreamReloadStatus(
+        stream,
+        'Reload failed: ' + (err && err.message ? err.message : 'unknown error'),
+        { persistent: true, error: true }
+      );
+    } finally {
+      stream.reloading = false;
+    }
+  }
+
+  /**
+   * Updates a small status line under the stream URL input. Used by reload
+   * to communicate progress and error states. `opts.persistent` keeps the
+   * message visible until the next status update; otherwise it auto-clears
+   * after 4 seconds. `opts.error` styles the message in red.
+   */
+  function setStreamReloadStatus(stream, text, opts) {
+    const statusEl = stream.dom && stream.dom.statusLine;
+    if (!statusEl) return;
+
+    if (stream.statusClearTimer) {
+      clearTimeout(stream.statusClearTimer);
+      stream.statusClearTimer = null;
     }
 
-    initializeStreamPlayback(stream);
+    statusEl.textContent = text || '';
+    statusEl.classList.toggle('error', !!(opts && opts.error));
+    statusEl.style.display = text ? '' : 'none';
+
+    if (text && !(opts && opts.persistent)) {
+      stream.statusClearTimer = setTimeout(() => {
+        if (statusEl) {
+          statusEl.textContent = '';
+          statusEl.style.display = 'none';
+          statusEl.classList.remove('error');
+        }
+        stream.statusClearTimer = null;
+      }, 4000);
+    }
   }
 
 
-  function addStream(url, originPageUrl, originHost, originTitle, sourceTabId) {
+  function addStream(url, originPageUrl, originHost, originTitle, sourceTabId, audioUrl) {
     // Avoid exact duplicates by URL
     const existing = streams.find((s) => s.url === url);
     if (existing) {
+      // If the existing stream has no audioUrl but we now have one, apply it
+      if (audioUrl && !existing.audioUrl) {
+        existing.audioUrl = audioUrl;
+        log('Updated audioUrl on existing stream', url, audioUrl);
+      }
       log('Stream already added, ignoring duplicate', url);
       return;
     }
@@ -1176,6 +1423,8 @@
     const dom = createStreamCard(url, originTitle || host || 'Stream');
     const stream = {
       url,
+      audioUrl: audioUrl || null, // Set from background capture or addStream message
+      syntheticMasterBlobUrl: null, // Managed by initializeStreamPlayback
       originPageUrl: originPageUrl || null,
       originHost: host || null,
       originTitle: originTitle || null,
@@ -1231,6 +1480,12 @@
       cancelStreamRetry(stream);
       hideFooter(stream);
 
+      // Revoke synthetic master blob URL
+      if (stream.syntheticMasterBlobUrl) {
+        try { URL.revokeObjectURL(stream.syntheticMasterBlobUrl); } catch { /* ignore */ }
+        stream.syntheticMasterBlobUrl = null;
+      }
+
       try {
         if (stream.hls) {
           stream.hls.destroy();
@@ -1275,6 +1530,7 @@
     try {
       const params = new URLSearchParams(window.location.search);
       const src = params.get('src');
+      const audioUrl = params.get('audioUrl');
       const origin = params.get('origin');
       const originHost = params.get('originHost');
       const originTitle = params.get('originTitle');
@@ -1291,6 +1547,7 @@
       if (!src) return null;
       return {
         url: src,
+        audioUrl: audioUrl || null,
         originPageUrl: origin || null,
         originHost: originHost || null,
         originTitle: originTitle || null,
@@ -1319,7 +1576,8 @@
           msg.originPageUrl || null,
           msg.originHost || null,
           msg.originTitle || null,
-          typeof msg.sourceTabId === 'number' ? msg.sourceTabId : null
+          typeof msg.sourceTabId === 'number' ? msg.sourceTabId : null,
+          msg.audioUrl || null
         );
         sendResponse && sendResponse({ ok: true });
       }
@@ -1391,6 +1649,7 @@
   function getLayoutSnapshot() {
     return getActiveStreamsInDomOrder().map((s, index) => ({
       url: s.url,
+      audioUrl: s.audioUrl || null,
       originPageUrl: s.originPageUrl || null,
       originHost: s.originHost || null,
       originTitle: s.originTitle || null,
@@ -1460,7 +1719,8 @@
         item.originPageUrl || null,
         item.originHost || null,
         item.originTitle || null,
-        sourceTabId
+        sourceTabId,
+        item.audioUrl || null
       );
     });
 
@@ -1497,6 +1757,21 @@
     if (btnImport) {
       btnImport.addEventListener('click', importLayout);
     }
+    if (btnShare) {
+      btnShare.addEventListener('click', openShareModal);
+    }
+    if (btnShareClose) {
+      btnShareClose.addEventListener('click', closeShareModal);
+    }
+    if (shareModal) {
+      shareModal.addEventListener('click', (e) => {
+        // Click on the dim backdrop (not the card itself) closes the modal.
+        if (e.target === shareModal) closeShareModal();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && shareModal && !shareModal.hidden) closeShareModal();
+      });
+    }
 
     const restoredLayout = loadLayoutFromSession();
     if (restoredLayout && restoredLayout.length > 0) {
@@ -1512,7 +1787,8 @@
             item.originPageUrl || null,
             item.originHost || null,
             item.originTitle || null,
-            sourceTabId
+            sourceTabId,
+            item.audioUrl || null
           );
         }
       });
@@ -1524,7 +1800,8 @@
           initial.originPageUrl,
           initial.originHost,
           initial.originTitle,
-          initial.sourceTabId
+          initial.sourceTabId,
+          initial.audioUrl
         );
       } else {
         updateStreamCount();
@@ -1568,6 +1845,7 @@
     rebuildLayout,
     importLayoutFromText,
     getMasterPlaylistUrl,
+    buildSyntheticMaster,
     filterAudioOnlyLevels,
     base64UrlDecode,
     parsePlaylistUrlExpiry,

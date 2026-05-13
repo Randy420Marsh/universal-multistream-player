@@ -16,14 +16,24 @@ and playing many of them simultaneously in a single multi-stream grid player.
     asking the user to refresh the page so the master playlist can be captured
 - **Generic support** for any other site — whatever .m3u8 is captured will be played
 - **Multi-stream grid** — watch many streams side-by-side in one tab (default)
-- **Flexible grid layout** — pin either a **max columns** OR a **max rows** value
-  (or leave both on Auto for aspect-aware smart tiling). Layout updates live
-  when you save the options page — no reload needed.
-  - `Max columns = 1` → single column stack, each stream uses full width
+- **Flexible auto-fit grid layout** — pin either a **max columns** OR a **max rows**
+  value (or leave both on Auto for aspect-aware smart tiling). The grid always
+  sizes every cell to fit the visible viewport — **no scrolling**, no fixed
+  per-cell minimum dimensions — and each video preserves its source aspect ratio
+  via `object-fit: contain`. Layout updates live when you save the options page.
+  - `Max columns = 1` → single column stack, all streams share the height
     (great for portrait monitors)
-  - `Max rows = 1` → single horizontal strip of streams
+  - `Max rows = 1` → single horizontal strip, all streams share the width
     (great for a thumbnail row at the top of a wide monitor)
-  - Both Auto → smart aspect-aware tiling that recomputes on viewport resize
+  - Both Auto → picks the cols×rows combo whose cell aspect is closest to 16:9
+- **Hardware-accelerated video** — each cell is composited as its own GPU layer
+  (`transform: translateZ(0)`, `contain: layout paint size`, `disableRemotePlayback`)
+  so a dense grid of HLS streams stays smooth even at 4K viewport sizes.
+- **Share to local network** (optional) — enable in Options to surface a button
+  in the player header with step-by-step instructions for casting / mirroring
+  the player tab to another LAN device (Chromecast, AirPlay, Miracast, KDE
+  Connect). Chrome extensions are sandboxed and cannot bind a server directly,
+  so the player guides you to Chrome’s built-in Cast feature instead.
 - **Drag-and-drop** stream reordering
 - **Per-stream quality and audio-track selectors**
 - **Inactivity detection** with configurable auto-retry; reload always re-fetches
