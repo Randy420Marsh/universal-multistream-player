@@ -537,10 +537,10 @@
 
   /**
    * Asks the background service worker for the latest captured playlist URL
-   * for this stream's source tab (preferred) or origin host (fallback).
-   * Returns the new URL string, or null if nothing newer is available.
+   * for this stream's source tab (preferred) or source page (fallback).
+   * Returns the new URL string, or null if nothing is known for that page.
    *
-   * Also updates `stream.audioUrl` if the background provides one.
+   * Also updates `stream.audioUrl` to the audio playlist that belongs to it.
    *
    * This is the shared building block used by both pre-flight expiry refresh
    * and the explicit Reload / retry paths — so all three resume strategies
@@ -555,47 +555,37 @@
       return null;
     }
 
-    const ask = (message) =>
-      new Promise((resolve) => {
-        try {
-          chrome.runtime.sendMessage(message, (res) => {
+    // The background only answers with a stream captured on this very page, so
+    // a card can never turn into another channel of the same site.
+    const resp = await new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: 'getLatestPlaylist',
+            tabId: stream.sourceTabId,
+            originPageUrl: stream.originPageUrl
+          },
+          (res) => {
             if (chrome.runtime.lastError) {
               log('fetchLatestPlaylistUrlFromBackground error', chrome.runtime.lastError.message);
               resolve(null);
             } else {
               resolve(res);
             }
-          });
-        } catch (err) {
-          log('fetchLatestPlaylistUrlFromBackground threw', err);
-          resolve(null);
-        }
-      });
-
-    let resp = null;
-
-    // Try the per-tab cache first. We also pass the originHost so the
-    // background can transparently fall back to its per-origin cache when
-    // the source tab has been closed.
-    if (typeof stream.sourceTabId === 'number' && stream.sourceTabId >= 0) {
-      resp = await ask({
-        type: 'getLatestPlaylistForTab',
-        tabId: stream.sourceTabId,
-        originHost: stream.originHost || null
-      });
-    }
-
-    // Explicit per-origin lookup if we never had a sourceTabId at all.
-    if ((!resp || !resp.ok) && stream.originHost) {
-      resp = await ask({ type: 'getLatestPlaylistForOrigin', originHost: stream.originHost });
-    }
+          }
+        );
+      } catch (err) {
+        log('fetchLatestPlaylistUrlFromBackground threw', err);
+        resolve(null);
+      }
+    });
 
     if (!resp || !resp.ok || !resp.playlistUrl) return null;
 
-    // Capture audioUrl from the response if provided
-    if (resp.audioUrl && !stream.audioUrl) {
-      stream.audioUrl = resp.audioUrl;
-      log('Captured audioUrl from background:', resp.audioUrl);
+    // A new video playlist comes with its own audio playlist (or none); the
+    // one we had may belong to an expired session.
+    if (resp.audioUrl || resp.playlistUrl !== stream.url) {
+      stream.audioUrl = resp.audioUrl || null;
     }
 
     return resp.playlistUrl;
@@ -1341,7 +1331,7 @@
         if (isPlaylistUrlExpired(stream.url)) {
           setStreamReloadStatus(
             stream,
-            'Token expired and source tab is closed. Click "Open page" to recapture.',
+            'Token expired and the source tab is closed or on another page. Click "Open page" to recapture.',
             { persistent: true, error: true }
           );
           stream.reloading = false;
