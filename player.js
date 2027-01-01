@@ -671,17 +671,43 @@
     });
   }
 
+  /**
+   * Returns true for a recording that is fine even though nothing is being
+   * downloaded: once it is fully buffered (or paused) there is nothing left to
+   * load, so the "no data for 10 seconds" rule only makes sense for live.
+   */
+  function isRecordingHealthy(stream) {
+    if (stream.isLive !== false) return false;
+    const video = stream.dom.video;
+    const playhead = video.currentTime;
+    const healthy = video.paused || playhead !== stream.lastPlayhead;
+    stream.lastPlayhead = playhead;
+    return healthy;
+  }
+
+  function checkStreamActivity(stream, now) {
+    if (!stream.hls && !stream.usesNativeHls) return;
+    if (stream.ended) return;
+    if (!stream.lastDataTime) return;
+    if (stream.isLive === false && stream.dom.video.ended) {
+      markStreamEnded(stream);
+      return;
+    }
+    if (isRecordingHealthy(stream)) {
+      stream.lastDataTime = now;
+      return;
+    }
+    if (now - stream.lastDataTime > 10000) {
+      markStreamEnded(stream);
+    }
+  }
+
   function startInactivityMonitor() {
     if (inactivityTimer) return;
     inactivityTimer = setInterval(() => {
       const now = Date.now();
       for (const stream of streams) {
-        if (!stream.hls && !stream.usesNativeHls) continue;
-        if (stream.ended) continue;
-        if (!stream.lastDataTime) continue;
-        if (now - stream.lastDataTime > 10000) {
-          markStreamEnded(stream);
-        }
+        checkStreamActivity(stream, now);
       }
     }, 2000);
   }
@@ -1068,6 +1094,7 @@
 
     stream.lastDataTime = Date.now();
     stream.ended = false;
+    stream.isLive = null; // unknown until the first playlist is parsed
 
     // Pre-flight: if the URL token has expired (Kick JWT, Twitch JSON token),
     // try to grab a fresh URL from the source tab before we waste time on a
@@ -1216,7 +1243,9 @@
         updateActivity();
       });
 
-      hls.on(Hls.Events.LEVEL_UPDATED, () => {
+      hls.on(Hls.Events.LEVEL_UPDATED, (event, data) => {
+        // A live stream that stops gets an end marker and turns into a recording.
+        stream.isLive = !data || !data.details || data.details.live !== false;
         updateActivity();
       });
 
@@ -1427,6 +1456,8 @@
       audioSelect: dom.audioSelect, // reference for audio track UI
       usesNativeHls: false,
       lastDataTime: Date.now(),
+      isLive: null, // false for recordings (VOD), set once the playlist is parsed
+      lastPlayhead: 0,
       ended: false,
       retryAttempts: 0,
       retryTimeoutId: null,
@@ -1434,6 +1465,15 @@
       destroyed: false,
       destroy: null
     };
+
+    // Playing a finished recording again
+    dom.video.addEventListener('play', () => {
+      if (!stream.ended || stream.isLive !== false) return;
+      clearEnded(stream);
+      cancelStreamRetry(stream);
+      stream.lastDataTime = Date.now();
+      if (stream.hls) stream.hls.startLoad();
+    });
 
     dom.removeBtn.addEventListener('click', () => {
       if (stream.destroy) {
@@ -1841,6 +1881,8 @@
     parsePlaylistUrlExpiry,
     isPlaylistUrlExpired,
     populateAudioTracks,
+    checkStreamActivity,
+    fetchLatestPlaylistUrlFromBackground,
     computeGridDimensions,
     migrateLayoutOptions,
     normalizeGridDimension,
