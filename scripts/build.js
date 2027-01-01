@@ -62,7 +62,7 @@ function createZip() {
     // Use system zip command (works on macOS/Linux)
     execSync(`cd "${DIST}" && zip -r "${zipPath}" .`, { stdio: 'inherit' });
     log(`Created: ${ZIP_NAME}`);
-  } catch (err) {
+  } catch {
     console.error('[build] Failed to create zip. Is `zip` installed?');
     process.exit(1);
   }
