@@ -537,10 +537,10 @@
 
   /**
    * Asks the background service worker for the latest captured playlist URL
-   * for this stream's source tab (preferred) or origin host (fallback).
-   * Returns the new URL string, or null if nothing newer is available.
+   * for this stream's source tab (preferred) or source page (fallback).
+   * Returns the new URL string, or null if nothing is known for that page.
    *
-   * Also updates `stream.audioUrl` if the background provides one.
+   * Also updates `stream.audioUrl` to the audio playlist that belongs to it.
    *
    * This is the shared building block used by both pre-flight expiry refresh
    * and the explicit Reload / retry paths — so all three resume strategies
@@ -555,47 +555,37 @@
       return null;
     }
 
-    const ask = (message) =>
-      new Promise((resolve) => {
-        try {
-          chrome.runtime.sendMessage(message, (res) => {
+    // The background only answers with a stream captured on this very page, so
+    // a card can never turn into another channel of the same site.
+    const resp = await new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: 'getLatestPlaylist',
+            tabId: stream.sourceTabId,
+            originPageUrl: stream.originPageUrl
+          },
+          (res) => {
             if (chrome.runtime.lastError) {
               log('fetchLatestPlaylistUrlFromBackground error', chrome.runtime.lastError.message);
               resolve(null);
             } else {
               resolve(res);
             }
-          });
-        } catch (err) {
-          log('fetchLatestPlaylistUrlFromBackground threw', err);
-          resolve(null);
-        }
-      });
-
-    let resp = null;
-
-    // Try the per-tab cache first. We also pass the originHost so the
-    // background can transparently fall back to its per-origin cache when
-    // the source tab has been closed.
-    if (typeof stream.sourceTabId === 'number' && stream.sourceTabId >= 0) {
-      resp = await ask({
-        type: 'getLatestPlaylistForTab',
-        tabId: stream.sourceTabId,
-        originHost: stream.originHost || null
-      });
-    }
-
-    // Explicit per-origin lookup if we never had a sourceTabId at all.
-    if ((!resp || !resp.ok) && stream.originHost) {
-      resp = await ask({ type: 'getLatestPlaylistForOrigin', originHost: stream.originHost });
-    }
+          }
+        );
+      } catch (err) {
+        log('fetchLatestPlaylistUrlFromBackground threw', err);
+        resolve(null);
+      }
+    });
 
     if (!resp || !resp.ok || !resp.playlistUrl) return null;
 
-    // Capture audioUrl from the response if provided
-    if (resp.audioUrl && !stream.audioUrl) {
-      stream.audioUrl = resp.audioUrl;
-      log('Captured audioUrl from background:', resp.audioUrl);
+    // A new video playlist comes with its own audio playlist (or none); the
+    // one we had may belong to an expired session.
+    if (resp.audioUrl || resp.playlistUrl !== stream.url) {
+      stream.audioUrl = resp.audioUrl || null;
     }
 
     return resp.playlistUrl;
@@ -681,17 +671,43 @@
     });
   }
 
+  /**
+   * Returns true for a recording that is fine even though nothing is being
+   * downloaded: once it is fully buffered (or paused) there is nothing left to
+   * load, so the "no data for 10 seconds" rule only makes sense for live.
+   */
+  function isRecordingHealthy(stream) {
+    if (stream.isLive !== false) return false;
+    const video = stream.dom.video;
+    const playhead = video.currentTime;
+    const healthy = video.paused || playhead !== stream.lastPlayhead;
+    stream.lastPlayhead = playhead;
+    return healthy;
+  }
+
+  function checkStreamActivity(stream, now) {
+    if (!stream.hls && !stream.usesNativeHls) return;
+    if (stream.ended) return;
+    if (!stream.lastDataTime) return;
+    if (stream.isLive === false && stream.dom.video.ended) {
+      markStreamEnded(stream);
+      return;
+    }
+    if (isRecordingHealthy(stream)) {
+      stream.lastDataTime = now;
+      return;
+    }
+    if (now - stream.lastDataTime > 10000) {
+      markStreamEnded(stream);
+    }
+  }
+
   function startInactivityMonitor() {
     if (inactivityTimer) return;
     inactivityTimer = setInterval(() => {
       const now = Date.now();
       for (const stream of streams) {
-        if (!stream.hls && !stream.usesNativeHls) continue;
-        if (stream.ended) continue;
-        if (!stream.lastDataTime) continue;
-        if (now - stream.lastDataTime > 10000) {
-          markStreamEnded(stream);
-        }
+        checkStreamActivity(stream, now);
       }
     }, 2000);
   }
@@ -1078,6 +1094,7 @@
 
     stream.lastDataTime = Date.now();
     stream.ended = false;
+    stream.isLive = null; // unknown until the first playlist is parsed
 
     // Pre-flight: if the URL token has expired (Kick JWT, Twitch JSON token),
     // try to grab a fresh URL from the source tab before we waste time on a
@@ -1226,7 +1243,9 @@
         updateActivity();
       });
 
-      hls.on(Hls.Events.LEVEL_UPDATED, () => {
+      hls.on(Hls.Events.LEVEL_UPDATED, (event, data) => {
+        // A live stream that stops gets an end marker and turns into a recording.
+        stream.isLive = !data || !data.details || data.details.live !== false;
         updateActivity();
       });
 
@@ -1341,7 +1360,7 @@
         if (isPlaylistUrlExpired(stream.url)) {
           setStreamReloadStatus(
             stream,
-            'Token expired and source tab is closed. Click "Open page" to recapture.',
+            'Token expired and the source tab is closed or on another page. Click "Open page" to recapture.',
             { persistent: true, error: true }
           );
           stream.reloading = false;
@@ -1437,6 +1456,8 @@
       audioSelect: dom.audioSelect, // reference for audio track UI
       usesNativeHls: false,
       lastDataTime: Date.now(),
+      isLive: null, // false for recordings (VOD), set once the playlist is parsed
+      lastPlayhead: 0,
       ended: false,
       retryAttempts: 0,
       retryTimeoutId: null,
@@ -1444,6 +1465,15 @@
       destroyed: false,
       destroy: null
     };
+
+    // Playing a finished recording again
+    dom.video.addEventListener('play', () => {
+      if (!stream.ended || stream.isLive !== false) return;
+      clearEnded(stream);
+      cancelStreamRetry(stream);
+      stream.lastDataTime = Date.now();
+      if (stream.hls) stream.hls.startLoad();
+    });
 
     dom.removeBtn.addEventListener('click', () => {
       if (stream.destroy) {
@@ -1851,6 +1881,8 @@
     parsePlaylistUrlExpiry,
     isPlaylistUrlExpired,
     populateAudioTracks,
+    checkStreamActivity,
+    fetchLatestPlaylistUrlFromBackground,
     computeGridDimensions,
     migrateLayoutOptions,
     normalizeGridDimension,
